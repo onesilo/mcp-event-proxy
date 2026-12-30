@@ -204,9 +204,18 @@ test("events from before a change of source or destination wait for a decision",
 });
 
 test("only what an event's place depends on counts as a change", () => {
-  const config = (extra: object) => parseConfig({ servers: { s: { url: "https://x.test/mcp" } }, targets: { c: { type: "claude", prompt: "p", cwd: "/tmp", ...extra } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const config = (extra: object, server: object = {}) => parseConfig({ servers: { s: { url: "https://x.test/mcp", ...server } }, targets: { c: { type: "claude", prompt: "p", cwd: "/tmp", ...extra } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
   assert.deepEqual(routes(config({ prompt: "other", maxRunsPerHour: 3 })), routes(config({})));
-  assert.notDeepEqual(routes(config({ cwd: "/usr" })), routes(config({})));
+  const base = routes(config({})).get("a")!;
+  for (const changed of [{ cwd: "/usr" }, { command: "/opt/other/claude" }, { mcpConfig: "/tmp/other.json" }]) {
+    const now = routes(config(changed)).get("a")!;
+    assert.notEqual(now.destination, base.destination, JSON.stringify(changed)); assert.equal(now.source, base.source);
+  }
+  for (const changed of [{ url: "https://y.test/mcp" }, { tokenEnv: "OTHER_TOKEN" }, { tokenCommand: ["print-token", "s3cret"] }]) {
+    const now = routes(config({}, changed)).get("a")!;
+    assert.notEqual(now.source, base.source, JSON.stringify(changed)); assert.equal(now.destination, base.destination);
+    assert.doesNotMatch(JSON.stringify(now), /s3cret/);
+  }
 });
 
 test("after a failed save the state refuses to go on, and an old file is not loaded", (t) => {

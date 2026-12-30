@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -75,16 +76,25 @@ export function targetEnv(config: Config, env: NodeJS.ProcessEnv = process.env):
   return clean;
 }
 
-/** Where each subscription's events come from and go to. Prompts and limits can change freely. */
+// Digests, because a URL, a command or an inline MCP config can hold a secret.
+const identity = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+
+/**
+ * Where each subscription's events come from and go to, including whose sign-in
+ * is used: another account is another source or destination. Prompts, models
+ * and limits can change freely.
+ */
 export function routes(config: Config): Map<string, Route> {
   return new Map(config.subscriptions.map((s) => {
     const t = config.targets[s.target]!;
+    const from = config.servers[s.server]!;
     const destination = t.type === "webhook" ? [t.type, t.url]
-      : t.type === "command" ? [t.type, t.cwd, ...t.command] : [t.type, t.cwd];
+      : t.type === "command" ? [t.type, t.cwd, t.command]
+        : [t.type, t.cwd, t.command, t.mcpConfig ?? null];
     return [s.id, {
       target: s.target,
-      source: JSON.stringify([config.servers[s.server]!.url, s.event, s.arguments]),
-      destination: JSON.stringify(destination),
+      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, s.event, s.arguments]),
+      destination: identity(destination),
     }];
   }));
 }

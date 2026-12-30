@@ -53,7 +53,7 @@ node dist/cli.js run --config config.json
 | `run` | Polls the servers and runs the targets |
 | `events <server>` | Lists the events a server offers |
 | `status` | Shows subscriptions, waiting events and failed ones |
-| `retry` | Queues the failed events again. Events from before a change of server, event or target stay aside unless you add `--adopt` |
+| `retry` | Queues the failed events again. Events from before a change of server, sign-in, event or target stay aside unless you add `--adopt` |
 
 ## Targets
 
