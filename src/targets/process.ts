@@ -99,37 +99,50 @@ function stat(pid: number | string): string[] {
   }
 }
 
+/** Process group and state of every process. Replaceable for tests. */
+export const processTable = {
+  read(): [group: number, state: string][] {
+    if (process.platform !== "linux") {
+      return execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 })
+        .trim().split("\n").map((line) => { const [group, state] = line.trim().split(/\s+/); return [Number(group), state ?? ""]; });
+    }
+    return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((name) => { const [state, , group] = stat(name); return [Number(group), state ?? ""]; });
+  },
+};
+
 /**
- * Whether the group still has a process that can do anything. A process that
- * ended but was not yet collected by its parent still counts as alive for a
- * signal, and its parent may take its time.
+ * Whether all that is left of the group has ended and only waits for its parent
+ * to collect it. Such a process still accepts signals, and its parent may take
+ * its time. When this cannot be seen, the answer is no.
  */
-function groupRunning(pid: number): boolean {
-  if (!groupAlive(pid)) return false;
-  const members = process.platform === "linux"
-    ? readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((name) => { const [state, , group] = stat(name); return [group, state]; })
-    : execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 })
-      .trim().split("\n").map((line) => line.trim().split(/\s+/));
-  return members.some(([group, state]) => Number(group) === pid && !/^[ZX]/.test(state ?? ""));
+function onlyEnded(pid: number): boolean {
+  try {
+    const members = processTable.read().filter(([group]) => group === pid);
+    return members.length > 0 && members.every(([, state]) => /^[ZX]/.test(state));
+  } catch { return false; }
 }
 
-/** Wait for the group to end. The clock of the computer may be changed meanwhile, so it is not used. */
-async function ended(pid: number, ms: number): Promise<boolean> {
+/** Wait until `done`, or for `ms`. The clock of the computer may be changed meanwhile, so it is not used. */
+async function wait(ms: number, done: (round: number) => boolean): Promise<boolean> {
   const end = performance.now() + ms;
-  for (let i = 1; performance.now() < end; i++) {
-    // The full check reads every process, so it is made less often.
-    if (!(i % 10 === 0 ? groupRunning(pid) : groupAlive(pid))) return true;
+  for (let round = 1; performance.now() < end; round++) {
+    if (done(round)) return true;
     await new Promise((r) => setTimeout(r, 20));
   }
-  return !groupRunning(pid);
+  return done(0);
 }
 
 /** Stop every process in the group, and return only when none is left running. */
 export async function stopGroup(pid: number): Promise<void> {
-  for (const [name, wait] of [["SIGTERM", limits.termMs], ["SIGKILL", limits.killMs]] as const) {
+  // Reading every process is slow, so it is not done in each round.
+  const over = (round: number) => !groupAlive(pid) || (round % 10 === 0 && onlyEnded(pid));
+  // A process may start another while the list is read, so the list proves
+  // nothing until SIGKILL has reached the whole group. Before that it only
+  // shortens the wait.
+  for (const [name, ms] of [["SIGTERM", limits.termMs], ["SIGKILL", limits.killMs]] as const) {
     if (!groupAlive(pid)) return;
     try { process.kill(-pid, name); } catch { /* checked below */ }
-    if (await ended(pid, wait)) return;
+    if (await wait(ms, over) && (name === "SIGKILL" || !groupAlive(pid))) return;
   }
   throw new StillRunningError(`process group ${pid} could not be stopped`);
 }
@@ -181,12 +194,14 @@ export async function stopLeftover(file: string): Promise<boolean> {
   const boot = bootId();
   const beforeBoot = boot !== "" && typeof saved.boot === "string" && saved.boot !== "" && saved.boot !== boot;
   if (typeof pid === "number" && Number.isInteger(pid) && pid > 1 && !beforeBoot && groupAlive(pid)) {
-    const now = startedAt(pid);
+    let now: string;
+    try { now = startedAt(pid); }
+    catch (err) { throw new StillRunningError(`cannot tell whether process group ${pid} is left over from an earlier run: ${(err as Error).message}`); }
     // The leader is gone but its group is not. That may be what is left of our
     // run, or a later group that was given the same number. Wait for it to end,
     // but never stop something we cannot identify.
     if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
-    else if ((now === "" || !saved.startedAt) && !(await ended(pid, limits.termMs))) {
+    else if ((now === "" || !saved.startedAt) && !(await wait(limits.termMs, () => !groupAlive(pid)))) {
       throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
     }
   }
