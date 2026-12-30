@@ -5,7 +5,7 @@ import { Proxy } from "./proxy.ts";
 import { WakeMonitor } from "./service-activity.ts";
 import { configuredService, notifyDesktop, paths, readManifest, serviceEnvironment } from "./service.ts";
 import { ServiceLog, reporter, type Diagnostic } from "./service-log.ts";
-import { acquireLock } from "./lock.ts";
+import { acquireLock, LockHeldError } from "./lock.ts";
 import { SignInChangedError } from "./oauth.ts";
 import { State, StorageError } from "./state.ts";
 import { StillRunningError } from "./targets/process.ts";
@@ -19,17 +19,26 @@ export function serviceFailure(error: unknown): Diagnostic {
   return { kind: "service-failed" };
 }
 
+/** Fixed startup categories, never the error text or path. */
+export function startupFailure(phase: "config" | "lock", error: unknown): Diagnostic {
+  if (phase === "config") return { kind: "service-config-failed" };
+  return error instanceof LockHeldError ? { kind: "service-lock-held" } : serviceFailure(error);
+}
+
 /** Internal entry point used by the logged-in user's LaunchAgent. */
-export async function runService(): Promise<void> {
+export async function runService(file?: string): Promise<void> {
   const e = serviceEnvironment();
   const p = paths(e.home);
   const report = reporter(new ServiceLog(p.log, e.uid), notifyDesktop, new ServiceLog(join(tmpdir(), "mcp-event-proxy", "service.log"), e.uid));
   let service, release: () => void;
-  try {
-    service = configuredService(readManifest(e), e);
-    release = acquireLock(service.config.stateDir);
-  } catch (error) {
-    report(serviceFailure(error));
+  try { service = configuredService(readManifest(e, file), e); }
+  catch (error) {
+    report(startupFailure("config", error));
+    throw new Error("Background service could not start.");
+  }
+  try { release = acquireLock(service.config.stateDir); }
+  catch (error) {
+    report(startupFailure("lock", error));
     throw new Error("Background service could not start.");
   }
   const { config, written } = service;

@@ -6,10 +6,15 @@ import type { ServiceActivity } from "./service-activity.ts";
 /** A failure may last all night: one notice an hour is enough. */
 const REPEAT_MS = 60 * 60_000;
 
-type Lifecycle = { kind: "service-started" | "service-stopped" | "service-failed" }
+type Lifecycle = { kind: "service-started" | "service-stopped" | "service-failed" | "service-config-failed" | "service-lock-held" }
   | { kind: "service-blocked"; reason: "process" | "storage" };
 export type Diagnostic = ServiceActivity | Lifecycle;
 const LIMIT = 256 * 1024;
+type ThrottledNotice = Exclude<NotificationKind, "dead-events">;
+const markerSuffix: Record<ThrottledNotice, string> = {
+  "service-blocked": ".blocked", "service-failed": ".failed", "poll-unauthorized": ".unauthorized",
+  "subscription-stopped": ".subscription-stopped", "service-config-failed": ".config", "service-lock-held": ".lock-held",
+};
 
 function exists(file: string): boolean {
   try { lstatSync(file); return true; }
@@ -27,7 +32,7 @@ function line(event: Diagnostic): string | undefined {
     case "service-blocked":
       return JSON.stringify({ at, kind: event.kind, reason: event.reason === "process" ? "process" : "storage" }) + "\n";
     case "subscription-stopped": case "run-finished": case "run-failed": case "rate-limited":
-    case "service-started": case "service-stopped": case "service-failed":
+    case "service-started": case "service-stopped": case "service-failed": case "service-config-failed": case "service-lock-held":
       return JSON.stringify({ at, kind: event.kind }) + "\n";
     default: return undefined;
   }
@@ -44,9 +49,8 @@ export class ServiceLog {
     this.limit = limit;
   }
   /** Repeated failures may survive a launchd restart; throttle each reason independently. */
-  shouldNotify(kind: "service-blocked" | "service-failed" | "poll-unauthorized", now = Date.now()): boolean {
-    const suffix = kind === "service-blocked" ? ".blocked" : kind === "service-failed" ? ".failed" : ".unauthorized";
-    const marker = this.file + suffix;
+  shouldNotify(kind: ThrottledNotice, now = Date.now()): boolean {
+    const marker = this.file + markerSuffix[kind];
     ensureDirectory(dirname(this.file), this.uid);
     if (exists(marker) && now - ownedFile(marker, this.uid).mtimeMs < REPEAT_MS) return false;
     const fd = openSync(marker, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
@@ -90,8 +94,8 @@ export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => vo
   return (event: Diagnostic): void => {
     try { log.write(event); } catch { /* Do not fail polling or agents over diagnostics. */ }
     const kind = event.kind === "poll-failed" && event.unauthorized === true ? "poll-unauthorized" : event.kind;
-    if (kind === "dead-events" || kind === "subscription-stopped" || kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
-      if (kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
+    if (kind === "dead-events" || kind === "subscription-stopped" || kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized" || kind === "service-config-failed" || kind === "service-lock-held") {
+      if (kind !== "dead-events") {
         const now = Date.now();
         if (now - (lastNotice.get(kind) ?? -Infinity) < REPEAT_MS) return;
         try { if (!log.shouldNotify(kind, now)) return; }

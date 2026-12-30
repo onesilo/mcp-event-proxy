@@ -5,7 +5,8 @@ import { readPrivate } from "../files.ts";
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 
 /** How long a stopped program may take before it is killed. Tests shorten it. */
-export const limits = { termMs: 10_000, killMs: 5_000, drainMs: 2_000 };
+export const limits = { termMs: 10_000, authTermMs: 35_000, killMs: 5_000, drainMs: 2_000 };
+const termGrace = (authGrace?: boolean) => authGrace ? Math.max(limits.termMs, limits.authTermMs) : limits.termMs;
 
 export interface ProcessResult { code: number | null; stdout: string; stderr: string }
 
@@ -28,7 +29,7 @@ const GATE = 'read -r go && [ "$go" = go ] && exec "$@"';
  * moves itself to another group on purpose cannot be followed.
  */
 export async function runProcess(command: string, args: string[], opts: {
-  cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv;
+  cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv; authGrace?: boolean;
 }): Promise<ProcessResult> {
   if (opts.signal.aborted) throw abortReason(opts.signal);
   const child = spawn("/bin/sh", ["-c", GATE, "gate", command, ...args], { cwd: opts.cwd, env: opts.env ?? process.env, stdio: "pipe", detached: true });
@@ -54,10 +55,10 @@ export async function runProcess(command: string, args: string[], opts: {
   // Once the group is gone its number can be given to others: never signal it again.
   let gone = false;
   try {
-    if (opts.pidFile) recordProcess(opts.pidFile, pid);
+    if (opts.pidFile) recordProcess(opts.pidFile, pid, opts.authGrace);
     child.stdin.end(`go\n${opts.input}`);
     const result = await Promise.race([exited, aborted]);
-    await stopGroup(pid);
+    await stopGroup(pid, termGrace(opts.authGrace));
     gone = true;
     if (opts.pidFile) rmSync(opts.pidFile, { force: true });
     if (result === "aborted" || opts.signal.aborted) throw abortReason(opts.signal);
@@ -69,7 +70,7 @@ export async function runProcess(command: string, args: string[], opts: {
     clearTimeout(timer);
     return { code: result.code, ...out };
   } catch (err) {
-    if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid);
+    if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid, termGrace(opts.authGrace));
     throw err;
   } finally {
     opts.signal.removeEventListener("abort", stop);
@@ -158,11 +159,11 @@ function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): "sent" | "gone" 
 }
 
 /** Stop every process in the group, and return only when none is left running. */
-export async function stopGroup(pid: number): Promise<void> {
+export async function stopGroup(pid: number, termMs = limits.termMs): Promise<void> {
   // Once the group was seen to be gone, return at once: its number may be given
   // to another group, so it must not be looked at or signalled again.
   if (!groupAlive(pid) || signalGroup(pid, "SIGTERM") === "gone") return;
-  for (const end = performance.now() + limits.termMs; ;) {
+  for (const end = performance.now() + termMs; ;) {
     if (await gone(pid, 200)) return;
     // A process may start another while the list is read, so before SIGKILL
     // the list proves nothing and only shortens the wait.
@@ -202,8 +203,8 @@ function bootId(): string {
   } catch { return ""; }
 }
 
-function recordProcess(file: string, pid: number): void {
-  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), boot: bootId() }), { mode: 0o600 });
+function recordProcess(file: string, pid: number, authGrace?: boolean): void {
+  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), boot: bootId(), authGrace }), { mode: 0o600 });
 }
 
 /**
@@ -213,7 +214,7 @@ function recordProcess(file: string, pid: number): void {
 export async function stopLeftover(file: string): Promise<boolean> {
   const text = readPrivate(file);
   if (text === undefined) return false;
-  let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown } = {};
+  let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown; authGrace?: unknown } = {};
   // An unreadable note was cut off while being written, before the program started.
   try { saved = JSON.parse(text); } catch { /* handled as no process */ }
   const { pid } = saved;
@@ -228,7 +229,7 @@ export async function stopLeftover(file: string): Promise<boolean> {
     // The leader is gone but its group is not. That may be what is left of our
     // run, or a later group that was given the same number. Wait for it to end,
     // but never stop something we cannot identify.
-    if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
+    if (now !== "" && now === saved.startedAt) { await stopGroup(pid, termGrace(saved.authGrace === true)); found = true; }
     else if ((now === "" || !saved.startedAt) && !(await gone(pid, limits.termMs)) && !(await staysEnded(pid))) {
       throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
     }

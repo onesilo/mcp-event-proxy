@@ -94,13 +94,16 @@ export class McpClient {
     const response = await send(this.server.url, {
       id, method, params, name, token, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    const text = await response.text();
-    if (response.status === 401 && token && renewed === undefined) {
-      // The token may have been ended early. Try once more if there is another.
-      const other = await this.server.token(token, signal);
-      if (other && other !== token) return this.call(method, params, name, signal, other);
+    if (response.status === 401) {
+      // Status is enough: the body could be a stream that never ends.
+      void response.body?.cancel().catch(() => {});
+      if (token && renewed === undefined) {
+        const other = await this.server.token(token, signal);
+        if (other && other !== token) return this.call(method, params, name, signal, other);
+      }
+      throw new McpError("the server refused the token (401)", { unauthorized: true });
     }
-    if (response.status === 401) throw new McpError("the server refused the token (401)", { unauthorized: true });
+    const text = await response.text();
     const message = parseBody(text, response.headers.get("content-type") ?? "", id);
     if (message?.error) {
       const code = Number(message.error.code) || 0;

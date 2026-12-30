@@ -77,6 +77,7 @@ export class OAuth {
   /** A token that works now. `rejected` is one the server just refused, `signIn` the one it must come from.
    * `signal` ends the waiting, but never a refresh that was sent: its answer must be saved. */
   async token(rejected?: string, signIn?: string | null, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     // Without a refresh token, the one we have is good until the server refuses it.
     const usable = (c: Credentials) => c.accessToken !== rejected
       && (!c.refreshToken || c.refreshAt === undefined || c.refreshAt > Date.now());
@@ -110,11 +111,15 @@ export class OAuth {
    * A token for a program that cannot tell us the server refused it, so ask the
    * server first. Without an answer in time, the saved one is the best we have.
    */
-  async checkedToken(signIn: string | null = this.signIn() ?? null): Promise<string> {
-    const token = await this.token(undefined, signIn);
-    const status = await ask(this.url, limits.askMs, token).then((r) => r.status, () => 0);
+  async checkedToken(signIn: string | null = this.signIn() ?? null, signal?: AbortSignal): Promise<string> {
+    const token = await this.token(undefined, signIn, signal);
+    // If we finished a refresh during shutdown, it is safely on disk now.
+    // Do not send another request or start another refresh.
+    signal?.throwIfAborted();
+    const status = await ask(this.url, limits.askMs, token, signal).then((r) => r.status, () => 0);
+    signal?.throwIfAborted();
     // Read again in any case: the sign-in may have changed or been renewed while we asked.
-    return this.token(status === 401 ? token : undefined, signIn);
+    return this.token(status === 401 ? token : undefined, signIn, signal);
   }
 
   async login(show: (url: string) => void): Promise<void> {
@@ -252,8 +257,9 @@ interface Found {
 }
 
 /** Only the status and headers matter: a server checks the token before anything else. */
-async function ask(url: string, ms: number, token?: string): Promise<Response> {
-  const response = await send(url, { id: 1, method: "server/discover", token, signal: AbortSignal.timeout(ms) });
+async function ask(url: string, ms: number, token?: string, signal?: AbortSignal): Promise<Response> {
+  const timeout = AbortSignal.timeout(ms);
+  const response = await send(url, { id: 1, method: "server/discover", token, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   await response.body?.cancel();
   return response;
 }

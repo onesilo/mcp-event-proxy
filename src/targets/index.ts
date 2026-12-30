@@ -26,7 +26,7 @@ class CommandTarget implements Target {
   constructor(config: CommandTargetConfig) { this.config = config; }
   async run(events: QueuedEvent[], ctx: TargetContext): Promise<TargetResult> {
     const [program, ...args] = this.config.command;
-    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env });
+    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
     if (run.code !== 0) throw new Error(`${program} stopped with code ${run.code}: ${run.stderr.trim().slice(-400)}`);
     return { summary: run.stdout.trim().slice(0, 500) };
   }

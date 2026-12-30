@@ -25,7 +25,7 @@ export class ClaudeTarget implements Target {
     const c = this.config;
     const { system, input } = buildPrompt(c.prompt, events);
     const run = await runProcess(c.command, [...claudeArgs(c), "--append-system-prompt", system, ...(resume ? ["--resume", resume] : [])],
-      { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env });
+      { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
     let output: ClaudeOutput | undefined;
     try { output = JSON.parse(run.stdout) as ClaudeOutput; } catch { /* reported below */ }
     // Anything but the full success answer means the events are tried again.

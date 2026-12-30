@@ -1,16 +1,15 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync, closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync,
   openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { removeFile, syncDir } from "./files.ts";
 import { tryLock } from "./lock.ts";
-import { parseConfig, routes } from "./config.ts";
-import type { Route } from "./types.ts";
+import { parseConfig } from "./config.ts";
 
 export const SERVICE_LABEL = "com.onesilo.mcp-event-proxy";
 const LAUNCHCTL = "/bin/launchctl";
@@ -40,7 +39,7 @@ export interface Manifest {
   /** Where the agent looks for programs: launchd itself would give it almost nothing. */
   path: string[];
   /** What the shell said about where state is kept, so that the service and its agents look there too. */
-  stateHome?: string;
+  stateHome: string;
 }
 
 export interface ServiceEnvironment {
@@ -96,7 +95,7 @@ export function serviceEnvironment(): ServiceEnvironment {
 export function paths(home: string) {
   const dir = join(home, "Library", "Application Support", "mcp-event-proxy");
   return {
-    dir, manifest: join(dir, "service.json"), log: join(dir, "service.log"),
+    dir, log: join(dir, "service.log"),
     plist: join(home, "Library", "LaunchAgents", SERVICE_LABEL + ".plist"),
   };
 }
@@ -222,6 +221,11 @@ function pinCommands(config: Config, e: ServiceEnvironment): Pin[] {
   return pins;
 }
 
+function configStamp(file: string, e: ServiceEnvironment): string {
+  const st = ownedFile(file, e.uid);
+  return `${st.ino}:${st.size}:${st.mtimeMs}`;
+}
+
 function loadPrivateConfig(file: string, e: ServiceEnvironment): Config {
   ownedFile(file, e.uid);
   // Config is intentionally not copied: this just validates the user's existing file.
@@ -231,16 +235,17 @@ function loadPrivateConfig(file: string, e: ServiceEnvironment): Config {
 export function createManifest(configFile: string, e: ServiceEnvironment): Manifest {
   checkPlatform(e);
   const configPath = realpathSync(resolve(e.cwd, configFile));
+  const stamp = configStamp(configPath, e);
   const config = loadPrivateConfig(configPath, e);
-  const st = ownedFile(configPath, e.uid);
+  if (configStamp(configPath, e) !== stamp) throw new Error("Configuration changed while installing. Try again.");
   const cli = realpathSync(e.cli);
   if (!statSync(cli).isFile()) throw new Error("Install the built CLI before installing the service.");
   ensureLocalState(config.stateDir, e);
   return {
-    version: 1, configPath, configStamp: `${st.ino}:${st.size}:${st.mtimeMs}`, stateDir: config.stateDir,
+    version: 1, configPath, configStamp: stamp, stateDir: config.stateDir,
     node: nodeProgram(e), cli, pins: pinCommands(config, e),
     path: e.path.split(delimiter).filter(isAbsolute),
-    ...(e.stateHome === undefined ? {} : { stateHome: e.stateHome }),
+    stateHome: e.stateHome ?? join(e.home, ".local", "state"),
   };
 }
 
@@ -251,7 +256,9 @@ export function configuredService(manifest: Manifest, e: ServiceEnvironment): { 
     || !Array.isArray(manifest.path)) {
     throw new Error("Invalid service manifest. Reinstall the service.");
   }
+  if (configStamp(manifest.configPath, e) !== manifest.configStamp) throw new Error("Configuration changed. Reinstall the service.");
   const config = loadPrivateConfig(manifest.configPath, e);
+  if (configStamp(manifest.configPath, e) !== manifest.configStamp) throw new Error("Configuration changed. Reinstall the service.");
   // Route identity must be identical to a foreground run of the same written
   // config. Resolving PATH is an execution detail, not a change of destination.
   const written = structuredClone(config);
@@ -292,11 +299,23 @@ function xml(text: string): string {
     .replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 }
 
-export function plist(manifest: Manifest): string {
-  const args = [manifest.node, manifest.cli, "service-run"].map((s) => `    <string>${xml(s)}</string>`).join("\n");
+export function manifestText(manifest: Manifest): string { return JSON.stringify(manifest, null, 2) + "\n"; }
+
+/** The plist refers to immutable settings, never to a mutable manifest pointer. */
+export function manifestPath(host: string, manifest: Manifest): string {
+  const digest = createHash("sha256").update(manifestText(manifest)).digest("hex");
+  return join(paths(host).dir, `service-${digest}.json`);
+}
+
+export function programArguments(manifest: Manifest, file: string): string[] {
+  return [manifest.node, manifest.cli, "service-run", "--manifest", file];
+}
+
+export function plist(manifest: Manifest, file: string): string {
+  const args = programArguments(manifest, file).map((s) => `    <string>${xml(s)}</string>`).join("\n");
   // The person's own order comes first, so an agent finds the same programs as in the shell.
   const path = [...new Set([...manifest.path, dirname(manifest.node), ...manifest.pins.map((p) => dirname(p.executable)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
-  const env = { PATH: path, MCP_EVENT_PROXY_CONFIG: manifest.configPath, ...(manifest.stateHome === undefined ? {} : { XDG_STATE_HOME: manifest.stateHome }) };
+  const env = { PATH: path, MCP_EVENT_PROXY_CONFIG: manifest.configPath, XDG_STATE_HOME: manifest.stateHome };
   const variables = Object.entries(env).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -321,11 +340,59 @@ ${args}
 `;
 }
 
-export function readManifest(e: ServiceEnvironment): Manifest {
-  checkPlatform(e);
+interface Installation { file: string; manifest: Manifest; spec: string }
+
+function readManifestFile(e: ServiceEnvironment, file: string): Manifest {
   const p = paths(e.home);
   ensureDirectory(p.dir, e.uid);
-  return JSON.parse(readPrivate(p.manifest, e.uid)) as Manifest;
+  if (!isAbsolute(file) || dirname(file) !== p.dir || !/^service-[a-f0-9]{64}\.json$/.test(basename(file))) {
+    throw new Error("Invalid service manifest reference.");
+  }
+  const data = readPrivate(file, e.uid);
+  const manifest = JSON.parse(data) as Manifest;
+  if (manifestPath(e.home, manifest) !== file || manifestText(manifest) !== data) {
+    throw new Error("Invalid service manifest. Reinstall the service.");
+  }
+  return manifest;
+}
+
+/** Only recognize a plist that exactly matches the private manifest it references. */
+function installation(e: ServiceEnvironment): Installation | undefined {
+  const p = paths(e.home);
+  if (!optionalStat(p.plist)) return undefined;
+  try {
+    const spec = readPrivate(p.plist, e.uid);
+    const match = /\/(service-[a-f0-9]{64}\.json)<\/string>/.exec(spec);
+    if (!match) throw new Error("No manifest reference.");
+    const file = join(p.dir, match[1]!);
+    const manifest = readManifestFile(e, file);
+    if (plist(manifest, file) !== spec) throw new Error("Plist differs.");
+    return { file, manifest, spec };
+  } catch {
+    throw new Error("An unmanaged or modified LaunchAgent exists; refusing to change it.");
+  }
+}
+
+export function readManifest(e: ServiceEnvironment, file?: string): Manifest {
+  checkPlatform(e);
+  if (file) return readManifestFile(e, file);
+  const active = installation(e);
+  if (!active) throw new Error("The service is not installed.");
+  return active.manifest;
+}
+
+/** The current plist alone is not proof that the job loaded into launchd is ours. */
+function checkLoaded(e: ServiceEnvironment, job: { ok: boolean; stdout: string }, active: Installation | undefined): void {
+  if (!job.ok) return;
+  if (active) {
+    const path = /^\s*path = (.+)$/m.exec(job.stdout)?.[1]?.trim();
+    const program = /^\s*program = (.+)$/m.exec(job.stdout)?.[1]?.trim();
+    const block = /^\s*arguments = \{\s*\n([\s\S]*?)^\s*\}/m.exec(job.stdout)?.[1];
+    const args = block?.split(/\r?\n/).map((a) => a.trim()).filter(Boolean);
+    if (path === paths(e.home).plist && program === active.manifest.node
+      && JSON.stringify(args) === JSON.stringify(programArguments(active.manifest, active.file))) return;
+  }
+  throw new Error("An unmanaged or changed LaunchAgent is loaded; refusing to stop it.");
 }
 
 function loadedJob(e: ServiceEnvironment) {
@@ -334,8 +401,10 @@ function loadedJob(e: ServiceEnvironment) {
   return job;
 }
 
-function bootout(e: ServiceEnvironment): void {
-  if (!loadedJob(e).ok) return;
+function bootout(e: ServiceEnvironment, active: Installation): void {
+  const job = loadedJob(e);
+  if (!job.ok) return;
+  checkLoaded(e, job, active);
   if (!e.launchctl(["bootout", serviceId(e)]).ok) {
     throw new Error("Could not stop the service. No installation files were removed.");
   }
@@ -363,16 +432,17 @@ function managing<T>(e: ServiceEnvironment, work: () => T): T {
   checkGui(e);
   const { dir } = paths(e.home);
   ensureDirectory(dir, e.uid);
+  if (!e.localDirectory(dir)) throw new Error("The management lock requires a local filesystem.");
   const release = tryLock(dir, "manage.lock");
   if (!release) throw new Error("Another service install or uninstall is running.");
   try { return work(); } finally { release(); }
 }
 
-export function installService(configFile: string, e = serviceEnvironment()): { changed: boolean; environmentWarning: boolean } {
-  return managing(e, () => install(configFile, e));
+export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
+  return managing(e, () => install(configFile, e, adopt));
 }
 
-function install(configFile: string, e: ServiceEnvironment): { changed: boolean; environmentWarning: boolean } {
+function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { changed: boolean; environmentWarning: boolean } {
   const manifest = createManifest(configFile, e);
   const { config } = configuredService(manifest, e);
   const environmentWarning = Object.values(config.servers).some((s) => !!s.tokenEnv || !!s.tokenCommandEnv?.length)
@@ -380,25 +450,32 @@ function install(configFile: string, e: ServiceEnvironment): { changed: boolean;
   const p = paths(e.home);
   ensureDirectory(p.dir, e.uid);
   ensureDirectory(dirname(p.plist), e.uid, false);
-  const existing = optionalStat(p.manifest);
-  if ((!existing && optionalStat(p.plist)) || (!existing && loadedJob(e).ok)) {
-    throw new Error("An unmanaged LaunchAgent with this label exists; refusing to replace it.");
+  const active = installation(e);
+  const job = loadedJob(e);
+  checkLoaded(e, job, active);
+  const file = manifestPath(e.home, manifest);
+  const data = manifestText(manifest);
+  const spec = plist(manifest, file);
+  if (active?.file === file && job.ok) return { changed: false, environmentWarning };
+  // Routes use the written config to stay compatible with foreground runs.
+  // If reinstall resolves an unchanged bare command somewhere else, ask
+  // before carrying its old cursor, queue or conversation into that program.
+  if (active && !adopt && manifest.pins.some((pin) => {
+    const old = active.manifest.pins.find((p) => p.kind === pin.kind && p.name === pin.name && p.configured === pin.configured);
+    return old && (old.executable !== pin.executable || (pin.kind === "token" && old.cwd !== pin.cwd));
+  })) {
+    throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");
   }
-  const data = JSON.stringify(manifest, null, 2) + "\n";
-  const spec = plist(manifest);
-  const same = existing && optionalStat(p.plist) &&
-    readPrivate(p.manifest, e.uid) === data && readPrivate(p.plist, e.uid) === spec;
-  if (same && loadedJob(e).ok) return { changed: false, environmentWarning };
-  if (existing) {
-    ownedFile(p.manifest, e.uid);
-    if (optionalStat(p.plist)) ownedFile(p.plist, e.uid);
-    bootout(e);
-  }
-  writePrivate(p.manifest, data, e.uid);
+  if (active) bootout(e, active);
+  if (optionalStat(file)) readManifestFile(e, file);
+  else writePrivate(file, data, e.uid);
+  // Publish the plist only after its referenced immutable manifest is durable.
   writePrivate(p.plist, spec, e.uid);
   if (!e.launchctl(["bootstrap", `gui/${e.uid}`, p.plist]).ok) {
     throw new Error("Could not load the service. Files kept; retry service install.");
   }
+  // The old generation cannot be loaded now; its plist has been replaced.
+  if (active && active.file !== file) removeFile(active.file);
   return { changed: true, environmentWarning };
 }
 
@@ -408,36 +485,28 @@ export function uninstallService(e = serviceEnvironment()): boolean {
 
 function uninstall(e: ServiceEnvironment): boolean {
   const p = paths(e.home);
-  if (!optionalStat(p.manifest)) {
-    if (optionalStat(p.plist) || loadedJob(e).ok) {
-      throw new Error("An unmanaged LaunchAgent exists; refusing to remove it.");
-    }
-    return false;
-  }
+  const active = installation(e);
+  const job = loadedJob(e);
+  checkLoaded(e, job, active);
+  if (!active) return false;
   ensureDirectory(p.dir, e.uid);
   ensureDirectory(dirname(p.plist), e.uid, false);
-  ownedFile(p.manifest, e.uid);
-  if (optionalStat(p.plist)) ownedFile(p.plist, e.uid);
-  bootout(e);
+  bootout(e, active);
   // The job's file first, and for good: after a power cut it must not load again.
   removeFile(p.plist);
-  removeFile(p.manifest);
+  removeFile(active.file);
   return true; // logs and event state are retained
 }
 
 export function serviceStatus(e = serviceEnvironment()): { installed: boolean; loaded: boolean; running: boolean } {
   checkGui(e);
-  const p = paths(e.home);
-  const installed = !!optionalStat(p.manifest) && !!optionalStat(p.plist);
-  if (installed) {
-    ownedFile(p.manifest, e.uid);
-    ownedFile(p.plist, e.uid);
-  }
+  const active = installation(e);
   const loaded = loadedJob(e);
-  return { installed, loaded: loaded.ok, running: loaded.ok && /^\s*state = running\s*$/m.test(loaded.stdout) };
+  checkLoaded(e, loaded, active);
+  return { installed: !!active, loaded: loaded.ok, running: loaded.ok && /^\s*state = running\s*$/m.test(loaded.stdout) };
 }
 
-export type NotificationKind = "dead-events" | "subscription-stopped" | "service-blocked" | "service-failed" | "poll-unauthorized";
+export type NotificationKind = "dead-events" | "subscription-stopped" | "service-blocked" | "service-failed" | "poll-unauthorized" | "service-config-failed" | "service-lock-held";
 
 /** Only fixed metadata reaches AppleScript: never a server, event or child error. */
 export function notificationArguments(kind: NotificationKind): string[] {
@@ -447,9 +516,13 @@ export function notificationArguments(kind: NotificationKind): string[] {
       ? "The service stopped to protect pending events. Check mcp-event-proxy service status and its log."
       : kind === "service-failed"
         ? "The background service failed. Run mcp-event-proxy service status and check its log; reinstall if the config changed."
-        : kind === "poll-unauthorized"
-          ? "A server refused its credentials. Sign in again with mcp-event-proxy login, or check its token."
-          : "A subscription stopped. Run mcp-event-proxy status.";
+        : kind === "service-config-failed"
+          ? "The background service configuration could not be loaded. Check the config and run mcp-event-proxy service install again."
+          : kind === "service-lock-held"
+            ? "Another proxy is using the state directory. Stop the foreground proxy before running the service."
+            : kind === "poll-unauthorized"
+              ? "A server refused its credentials. Sign in again with mcp-event-proxy login, or check its token."
+              : "A subscription stopped. Run mcp-event-proxy status.";
   return ["-e", `display notification "${message}" with title "MCP Event Proxy"`];
 }
 

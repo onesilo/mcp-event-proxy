@@ -13,6 +13,7 @@ import { limits, OAuth, SignInChangedError } from "../src/oauth.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State } from "../src/state.ts";
 import { createTarget } from "../src/targets/index.ts";
+import { limits as processLimits, StillRunningError } from "../src/targets/process.ts";
 import { signInOfRun } from "../src/token.ts";
 import { fakeServer, tempDir, until } from "./helpers.ts";
 
@@ -445,4 +446,48 @@ test("without a refresh token, a token is used until the server refuses it", asy
   const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
   await oauth.login(browser(s)); await edit(dir, { refreshToken: undefined, refreshAt: 1 });
   assert.equal(await oauth.token(), "access-1"); await assert.rejects(oauth.token("access-1"), /has ended/);
+});
+
+
+test("a failed stop takes precedence over a sign-in change", { timeout: 5000 }, async (t) => {
+  const dir = tempDir(t); let id = "one", started = false;
+  const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+  const config = two(dir, server.url, "command"), state = new State(join(dir, "state.json"));
+  const run = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined,
+    client: () => new McpClient({ url: server.url, token: async () => "t" }), log() {}, signInCheckMs: 10,
+    target: () => ({ async run(_events, ctx) {
+      started = true;
+      await new Promise((_r, reject) => ctx.signal.addEventListener("abort", () => reject(new StillRunningError("still running")), { once: true }));
+      return {};
+    } }) }).run(new AbortController().signal);
+  run.catch(() => {});
+  await until(() => started, "run began"); id = "two";
+  await assert.rejects(run, StillRunningError);
+  assert.equal(state.snapshot().queue.length, 1);
+});
+
+test("stopping an agent group lets a sent headers refresh finish and save", { timeout: 10000 }, async (t) => {
+  const dir = tempDir(t); const s = await authServer(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { refreshAt: 1 });
+  // Shorten the ordinary grace so this would kill the in-flight refresh.
+  // The separate OAuth grace must keep the helper alive until it saves.
+  const previous = { ...processLimits };
+  processLimits.termMs = 100; processLimits.authTermMs = 2000;
+  t.after(() => { Object.assign(processLimits, previous); });
+  s.slowMs = 700;
+  const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+  const path = join(dir, "config.json"), cli = new URL("../src/cli.ts", import.meta.url).pathname;
+  const launch = `const {spawn}=require("child_process"); const child=spawn(process.execPath,${JSON.stringify([cli, "headers", "s", "--config", path])},{stdio:"ignore"}); child.on("exit",()=>process.exit(0));setInterval(()=>{},1000);`;
+  const written = { stateDir: dir, servers: { source: { url: server.url }, s: { url: `${s.origin}/mcp`, auth: "oauth" } },
+    targets: { c: { type: "command", command: [process.execPath, "-e", launch], cwd: dir, batchSeconds: 0 } },
+    subscriptions: [{ id: "a", server: "source", event: "n", target: "c" }] };
+  writeFileSync(path, JSON.stringify(written), { mode: 0o600 });
+  const config = parseConfig(written), state = new State(join(dir, "state.json")), stop = new AbortController();
+  const run = new Proxy({ config, state, signIn: (n) => n === "s" ? oauth.signIn() : undefined,
+    client: () => new McpClient({ url: server.url, token: async () => "t" }), target: (_n, c) => createTarget(c), log() {} }).run(stop.signal);
+  t.after(async () => { stop.abort(); await run; });
+  await until(() => s.refreshes === 1, "refresh already sent");
+  stop.abort(); await run;
+  assert.equal(await oauth.token(), "access-2"); assert.equal(s.refreshes, 1);
+  assert.equal(state.snapshot().queue.length, 1);
 });

@@ -5,17 +5,17 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   configuredService, createManifest, installService, launchctlTimeout, notificationArguments,
-  paths, readManifest, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
+  paths, readManifest, manifestPath, manifestText, programArguments, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
 import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-activity.ts";
 import { fakeServer, tempDir, until } from "./helpers.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { acquireLock, tryLock } from "../src/lock.ts";
+import { acquireLock, tryLock, LockHeldError } from "../src/lock.ts";
 import { readToken } from "../src/token.ts";
 import { StillRunningError } from "../src/targets/process.ts";
-import { serviceFailure } from "../src/service-run.ts";
+import { serviceFailure, startupFailure } from "../src/service-run.ts";
 import { parseConfig, routes } from "../src/config.ts";
 import { McpError, type McpClient } from "../src/mcp.ts";
 
@@ -41,7 +41,7 @@ function fixture(t: TestContext) {
   };
   const writeConfig = () => writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   writeConfig();
-  let loaded = false;
+  let loaded = false, loadedInfo = "";
   const calls: string[][] = [];
   const e: ServiceEnvironment = {
     home, uid, platform: "darwin", node: process.execPath, cli, cwd: home, path: bin,
@@ -49,8 +49,12 @@ function fixture(t: TestContext) {
     launchctl(args) {
       calls.push(args);
       if (args[0] === "print" && args[1] === `gui/${uid}`) return { ok: true, stdout: "" };
-      if (args[0] === "print") return { ok: loaded, stdout: loaded ? "state = running" : "" };
-      if (args[0] === "bootstrap") loaded = true;
+      if (args[0] === "print") return { ok: loaded, stdout: loaded ? loadedInfo : "" };
+      if (args[0] === "bootstrap") {
+        const manifest = readManifest(e);
+        loadedInfo = `path = ${paths(home).plist}\nstate = running\nprogram = ${manifest.node}\narguments = {\n${programArguments(manifest, manifestPath(home, manifest)).join("\n")}\n}\n`;
+        loaded = true;
+      }
       if (args[0] === "bootout") loaded = false;
       return { ok: true, stdout: "" };
     },
@@ -81,9 +85,10 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   assert.ok(launchctlTimeout(["bootout"]) > 60_000);
   assert.equal(launchctlTimeout(["print"]), 20_000);
   assert.ok(!spec.includes("TOKEN-MUST-NOT-COPY") && !spec.includes("SECRET-ARGUMENT"));
-  const raw = readFileSync(p.manifest, "utf8");
+  const fileForManifest = manifestPath(home, manifest);
+  const raw = readFileSync(fileForManifest, "utf8");
   assert.ok(!raw.includes("TOKEN-MUST-NOT-COPY") && !raw.includes("SECRET-ARGUMENT"));
-  for (const item of [p.plist, p.manifest]) assert.equal(statSync(item).mode & 0o777, 0o600);
+  for (const item of [p.plist, fileForManifest]) assert.equal(statSync(item).mode & 0o777, 0o600);
   for (const item of [p.dir, state]) assert.equal(statSync(item).mode & 0o777, 0o700);
   assert.deepEqual(serviceStatus(e), { installed: true, loaded: true, running: true });
   assert.equal(installService(file, e).changed, false);
@@ -100,7 +105,7 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   writeFileSync(join(state, "state.json"), "stored events", { mode: 0o600 });
   assert.equal(uninstallService(e), true);
   assert.equal(existsSync(p.plist), false);
-  assert.equal(existsSync(p.manifest), false);
+  assert.equal(existsSync(fileForManifest), false);
   assert.equal(readFileSync(join(state, "state.json"), "utf8"), "stored events");
   assert.equal(uninstallService(e), false);
   assert.deepEqual(serviceStatus(e), { installed: false, loaded: false, running: false });
@@ -133,6 +138,60 @@ test("service refuses unsafe config, root and unmanaged agents; changes require 
   config.targets.a.command[0] = "missing-program";
   writeConfig();
   assert.throws(() => createManifest(file, e), /could not be resolved/);
+});
+
+test("a modified plist or a different loaded job is never stopped or replaced", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, home, calls } = f;
+  const p = paths(home); installService(file, e);
+  const original = readFileSync(p.plist, "utf8");
+  writeFileSync(p.plist, original.replace("<key>KeepAlive</key><true/>", "<key>KeepAlive</key><false/>"));
+  assert.throws(() => installService(file, e), /unmanaged or modified/);
+  assert.throws(() => uninstallService(e), /unmanaged or modified/);
+  assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
+  writeFileSync(p.plist, original);
+  const call = e.launchctl;
+  e.launchctl = (args) => args[0] === "print" && args[1]?.endsWith("/com.onesilo.mcp-event-proxy")
+    ? { ok: true, stdout: "path = /someone/else.plist\nprogram = /bin/true\narguments = {\n/bin/true\n}\n" }
+    : call(args);
+  assert.throws(() => installService(file, e), /unmanaged or changed/);
+  assert.throws(() => uninstallService(e), /unmanaged or changed/);
+  assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
+  assert.equal(readFileSync(p.plist, "utf8"), original);
+});
+
+test("interrupted publication leaves the previous plist referring to its own generation", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, home } = f;
+  installService(file, e); const before = readManifest(e), original = manifestPath(home, before);
+  const oldPlist = readFileSync(paths(home).plist, "utf8");
+  e.path = "/new/folder:" + e.path;
+  const after = createManifest(file, e), next = manifestPath(home, after);
+  assert.notEqual(next, original);
+  writeFileSync(next, manifestText(after), { mode: 0o600 }); // crash before plist publication
+  assert.deepEqual(readManifest(e), before);
+  assert.deepEqual(readManifest(e, next), after);
+  assert.equal(readFileSync(paths(home).plist, "utf8"), oldPlist);
+  assert.equal(installService(file, e).changed, true);
+  assert.deepEqual(readManifest(e), after);
+  assert.ok(readFileSync(paths(home).plist, "utf8").includes(next));
+  assert.equal(existsSync(original), false);
+});
+
+test("reinstall resolving the same bare command differently requires explicit adoption", (t) => {
+  const f = fixture(t); if (!f) return;
+  const { e, file, home, calls } = f; installService(file, e);
+  const another = join(home, "other-bin"); mkdirSync(another);
+  writeFileSync(join(another, "agent"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  e.path = another + ":" + e.path;
+  const previous = readManifest(e);
+  assert.throws(() => installService(file, e), /--adopt/);
+  assert.deepEqual(readManifest(e), previous);
+  assert.equal(calls.filter((a) => a[0] === "bootout").length, 0);
+  assert.equal(installService(file, e, true).changed, true);
+  assert.ok(readManifest(e).pins.every((pin) => pin.executable === join(another, "agent")));
+  const bootouts = calls.filter((a) => a[0] === "bootout").length;
+  e.cwd = another;
+  assert.throws(() => installService(file, e), /--adopt/);
+  assert.equal(calls.filter((a) => a[0] === "bootout").length, bootouts);
 });
 
 test("service pins stable executable symlinks, validates upgrades and picks only the active Node", (t) => {
@@ -187,17 +246,18 @@ test("install waits for launchd to unload, and refuses replacing files on a stuc
   writeConfig();
   assert.equal(installService(file, e).changed, true);
   assert.equal(waits, 3);
-  const manifest = readFileSync(p.manifest, "utf8"), spec = readFileSync(p.plist, "utf8");
+  const activeFile = manifestPath(home, readManifest(e));
+  const manifest = readFileSync(activeFile, "utf8"), spec = readFileSync(p.plist, "utf8");
   config.targets.a.command.push("another-change");
   writeConfig();
   neverStops = true;
   assert.throws(() => installService(file, e), /still loaded/);
   assert.equal(waits, 3 + 65_000 / 250, "bounded polling attempts");
-  assert.equal(readFileSync(p.manifest, "utf8"), manifest);
+  assert.equal(readFileSync(activeFile, "utf8"), manifest);
   assert.equal(readFileSync(p.plist, "utf8"), spec);
   unknown = true;
   assert.throws(() => uninstallService(e), /determine service status/);
-  assert.equal(readFileSync(p.manifest, "utf8"), manifest);
+  assert.equal(readFileSync(activeFile, "utf8"), manifest);
   assert.equal(readFileSync(p.plist, "utf8"), spec);
 });
 
@@ -210,7 +270,7 @@ test("token-command credential variables trigger an install warning without copy
   assert.equal(install.environmentWarning, true);
   const p = paths(home);
   assert.doesNotMatch(readFileSync(p.plist, "utf8"), /VAULT_KEY/);
-  assert.doesNotMatch(readFileSync(p.manifest, "utf8"), /VAULT_KEY/);
+  assert.doesNotMatch(readFileSync(manifestPath(home, readManifest(e)), "utf8"), /VAULT_KEY/);
   const configured = configuredService(readManifest(e), e);
   assert.deepEqual(configured.config.servers.s?.tokenCommandEnv, ["VAULT_KEY"]);
   assert.deepEqual(routes(configured.written), routes(parseConfig(JSON.parse(readFileSync(file, "utf8")))));
@@ -295,6 +355,24 @@ test("proxy polls immediately after a simulated wake, not only at its scheduled 
   await until(() => polls === 2, "wake poll");
   stop.abort();
   await run;
+});
+
+test("a wake aborts an in-flight poll and immediately retries without counting a failure", async (t) => {
+  const dir = tempDir(t); let now = 0, polls = 0, aborted = false;
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: "https://example.test/mcp" } }, targets: { c: { type: "command", command: ["true"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const wake = new WakeMonitor(() => now), stop = new AbortController(), activity: ServiceActivity[] = [];
+  const state = new State(join(dir, "state.json"));
+  const run = new Proxy({ config, state, log() {}, pollWake: wake, activity: (a) => activity.push(a),
+    client: () => ({ async poll(_p: unknown, signal: AbortSignal) {
+      if (++polls === 1) await new Promise((_r, reject) => signal.addEventListener("abort", () => { aborted = true; reject(signal.reason); }, { once: true }));
+      return { events: [], cursor: "c", truncated: false, hasMore: false, nextPollMs: 120_000 };
+    } }) as unknown as McpClient, target: () => ({ async run() { return {}; } }) }).run(stop.signal);
+  t.after(async () => { stop.abort(); await run; });
+  await until(() => polls === 1, "poll in flight");
+  now += 60_000; wake.tick();
+  await until(() => polls === 2 && state.snapshot().subscriptions.a?.cursor === "c", "poll retried after wake");
+  assert.equal(aborted, true); assert.ok(!activity.some((a) => a.kind === "poll-failed"));
+  stop.abort(); await run;
 });
 
 test("stopped subscriptions and dead events reach the desktop reporter without raw errors", async (t) => {
@@ -449,6 +527,28 @@ test("startup/runtime service failures and refused credentials notify independen
   assert.equal(statSync(file + ".unauthorized").mode & 0o777, 0o600);
 });
 
+test("startup configuration, lock contention and stopped-subscription notices are fixed and throttled across restarts", (t) => {
+  const dir = tempDir(t), uid = process.getuid?.() ?? 1, file = join(dir, "service.log");
+  chmodSync(dir, 0o700);
+  const notices: string[] = [];
+  const make = () => reporter(new ServiceLog(file, uid), (kind) => notices.push(kind));
+  for (let i = 0; i < 2; i++) {
+    make()(startupFailure("config", new Error("PRIVATE CONFIG PATH")));
+    make()(startupFailure("lock", new LockHeldError("PRIVATE STATE PATH")));
+    make()({ kind: "subscription-stopped" });
+  }
+  assert.deepEqual(notices, ["service-config-failed", "service-lock-held", "subscription-stopped"]);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /PRIVATE/);
+  assert.match(notificationArguments("service-config-failed")[1]!, /service install/);
+  assert.match(notificationArguments("service-lock-held")[1]!, /Stop the foreground proxy/);
+});
+
+test("management lock refuses nonlocal storage even with local event state", (t) => {
+  const f = fixture(t); if (!f) return;
+  assert.throws(() => installService(f.file, { ...f.e, localDirectory: (p) => p !== paths(f.home).dir }), /management lock requires a local/);
+  assert.equal(f.calls.some((a) => a[0] === "bootstrap"), false);
+});
+
 test("local filesystem check accepts an isolated Mac directory", { skip: process.platform !== "darwin" }, (t) => {
   // No launchctl or installation: only df in an isolated local temp directory.
   assert.equal(serviceEnvironment().localDirectory(tempDir(t)), true);
@@ -470,15 +570,16 @@ test("the real service uses the OAuth sign-in, and starts over when it changes",
   const signIn = (id: string) => writeFileSync(join(state, "auth", "s.json"), JSON.stringify({ version: 1, signIn: id, serverUrl: server.url, accessToken: `token-${id}` }), { mode: 0o600 });
   signIn("one");
   const p = paths(home);
-  mkdirSync(p.dir, { recursive: true, mode: 0o700 });
-  writeFileSync(p.manifest, JSON.stringify(createManifest(file, e)), { mode: 0o600 });
-  const service = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "service-run"], { env: { ...process.env, HOME: home }, stdio: "ignore" });
+  e.cli = new URL("../src/cli.ts", import.meta.url).pathname;
+  installService(file, e); // mocked launchctl; real service entry uses its immutable manifest.
+  const generation = manifestPath(home, readManifest(e));
+  const service = spawn(process.execPath, [e.cli, "service-run", "--manifest", generation], { env: { ...process.env, HOME: home }, stdio: "ignore" });
   t.after(() => service.kill("SIGKILL"));
   const exited = new Promise((done) => service.once("exit", done));
   const queue = () => existsSync(join(state, "state.json")) ? JSON.parse(readFileSync(join(state, "state.json"), "utf8")).queue : [];
   await until(() => queue().length > 0, "the first event is saved");
   signIn("two");
-  assert.equal(await exited, 0);
+  assert.equal(await Promise.race([exited, new Promise((r) => { setTimeout(r, 15_000, "still running").unref(); })]), 0);
   assert.ok(seen.every((token) => token === "Bearer token-one"));
   const log = readFileSync(p.log, "utf8");
   assert.match(log, /service-stopped/); assert.doesNotMatch(log, /service-failed|token-/);
@@ -495,9 +596,10 @@ test("one install or uninstall at a time, and a manifest that is a pipe is refus
   const release = tryLock(p.dir, "manage.lock")!;
   assert.throws(() => installService(f.file, f.e), /Another service/); assert.throws(() => uninstallService(f.e), /Another service/);
   release(); assert.equal(f.calls.some((c) => c[0] === "bootstrap"), false); assert.equal(installService(f.file, f.e).changed, true);
-  rmSync(p.manifest); execFileSync("mkfifo", ["-m", "600", p.manifest]);
+  const generation = manifestPath(f.home, readManifest(f.e));
+  rmSync(generation); execFileSync("mkfifo", ["-m", "600", generation]);
   // In another process, because a blocked open would hang the tests too.
-  const read = `import("${new URL("../src/service.ts", import.meta.url).href}").then((s) => s.readManifest({ home: ${JSON.stringify(f.home)}, uid: ${f.e.uid}, platform: "darwin" }))`;
+  const read = `import("${new URL("../src/service.ts", import.meta.url).href}").then((s) => s.readManifest({ home: ${JSON.stringify(f.home)}, uid: ${f.e.uid}, platform: "darwin" }, ${JSON.stringify(generation)}))`;
   assert.throws(() => execFileSync(process.execPath, ["-e", read], { timeout: 5000, stdio: "pipe" }), (err: any) => err.status === 1 && /private and owned/.test(String(err.stderr)));
 });
 
@@ -505,6 +607,7 @@ test("the service looks for programs, state and token files where the shell did"
   const f = fixture(t); if (!f) return; const { e, home, file, config } = f;
   writeFileSync(join(home, "token.txt"), "from-a-file", { mode: 0o600 });
   config.servers.s.tokenCommand = ["/bin/cat", "token.txt"]; f.writeConfig();
+  assert.equal(createManifest(file, e).stateHome, join(home, ".local", "state"));
   e.path = `/first/bin:${e.path}`; e.stateHome = "/some/state"; installService(file, e);
   const spec = readFileSync(paths(home).plist, "utf8"); const path = /<key>PATH<\/key><string>([^<]*)/.exec(spec)![1]!.split(":");
   assert.equal(path[0], "/first/bin"); assert.ok(path.indexOf("/bin") > 1, "the folder of a pinned program comes after the person's own");

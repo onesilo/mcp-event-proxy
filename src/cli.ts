@@ -23,6 +23,7 @@ const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
   mcp-event-proxy retry            queue the failed events again (stop "run" first)
                                    --adopt includes those from before a settings change
   mcp-event-proxy service install  install and load the macOS login service
+                                   --adopt allows changed pinned programs/folders
   mcp-event-proxy service uninstall  stop and remove the login service
   mcp-event-proxy service status   show whether the macOS service is loaded
 
@@ -32,18 +33,18 @@ const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { config: { type: "string" }, adopt: { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: { config: { type: "string" }, manifest: { type: "string" }, adopt: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   const [command, argument] = positionals;
   if (values.help || !command) { process.stdout.write(HELP); return; }
   if (command === "service-run") {
     // Internal daemon entry. Never print exception details to launchd.
-    try { await runService(); } catch { process.stderr.write("mcp-event-proxy: background service failed\n"); process.exitCode = 1; }
+    try { await runService(values.manifest); } catch { process.stderr.write("mcp-event-proxy: background service failed\n"); process.exitCode = 1; }
     return;
   }
   if (command === "service") {
     if (argument === "install") {
-      const result = installService(values.config ?? defaultConfigPath());
+      const result = installService(values.config ?? defaultConfigPath(), undefined, values.adopt);
       console.log(result.changed ? "Service installed and loaded." : "Service is already installed.");
       if (result.environmentWarning) console.log("The login service does not inherit shell secrets; make sure tokenEnv, tokenCommandEnv and webhook secretEnv credentials are available at login.");
     } else if (argument === "uninstall") {
@@ -110,8 +111,9 @@ async function main(): Promise<void> {
       const auth = oauth();
       // Claude Code stops waiting after 10 seconds. A refresh token works once,
       // so finish and save the new one anyway: the next try finds it.
-      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
-      const token = await auth.checkedToken(signInOfRun(server()));
+      const stop = new AbortController();
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => stop.abort());
+      const token = await auth.checkedToken(signInOfRun(server()), stop.signal);
       process.stdout.write(`${JSON.stringify({ Authorization: `Bearer ${token}` })}\n`);
       return;
     }

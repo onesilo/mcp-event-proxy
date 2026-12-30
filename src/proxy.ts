@@ -79,7 +79,12 @@ export class Proxy {
       this.o.log("warn", `set aside ${lost} event(s) whose subscription or target was changed or removed`);
     }
     let first: unknown;
-    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => { first ??= err; failed.abort(); });
+    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => {
+      // A sign-in change is a normal restart, not a reason to hide a failed
+      // save or a group that we couldn't stop during that restart.
+      if (first === undefined || (first instanceof SignInChangedError && !(err instanceof SignInChangedError))) first = err;
+      failed.abort();
+    });
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
@@ -111,11 +116,14 @@ export class Proxy {
     while (!signal.aborted) {
       let wait: number;
       const generation = this.o.pollWake?.generation;
+      const wake = new AbortController();
+      const unsubscribe = this.o.pollWake?.subscribe(() => wake.abort());
+      const polling = AbortSignal.any([signal, wake.signal]);
       try {
         const poll = await client.poll({
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
-        }, signal);
+        }, polling);
         this.checkSignIn(sub.server);
         const added = state.recordPoll(sub.id, route, poll);
         this.o.activity?.({ kind: "poll", count: added });
@@ -128,6 +136,9 @@ export class Proxy {
         if (err instanceof StorageError || err instanceof StillRunningError || err instanceof SignInChangedError) throw err;
         this.checkSignIn(sub.server);
         if (signal.aborted) return;
+        // A wake interrupted this request, not the subscription. Retry now;
+        // token refreshes already sent finish and save before this happens.
+        if (wake.signal.aborted) continue;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
           state.stop(sub.id, message);
@@ -139,7 +150,7 @@ export class Proxy {
         this.o.activity?.({ kind: "poll-failed", unauthorized: err instanceof McpError && err.unauthorized });
         wait = this.backoff(failures);
         log(err instanceof McpError && err.unauthorized ? "error" : "warn", `${sub.id}: ${message}; next try in ${Math.round(wait / 1000)}s`);
-      }
+      } finally { unsubscribe?.(); }
       await waitForPoll(wait, signal, this.o.pollWake, generation);
     }
   }
@@ -182,7 +193,7 @@ export class Proxy {
       let result;
       try {
         result = await target.run(events, {
-          target: name, pidFile, env, sessionId: state.session(name, destination),
+          target: name, pidFile, env, authGrace: given.length > 0, sessionId: state.session(name, destination),
           signal: AbortSignal.any([config.type === "webhook" ? delivery : signal, timeout]),
         });
       } catch (err) {

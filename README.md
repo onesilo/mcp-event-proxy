@@ -82,13 +82,22 @@ configured target and token command. Stable symlinks can follow routine program
 updates without a reinstall. Run `service install --config /absolute/path/to/config.json`
 again after editing any config setting, changing command entry points or moving
 the installation: a running service does not reload config automatically.
+If reinstall resolves the same configured command to a different executable or
+a token command to a different working folder, it refuses to continue unless
+you explicitly add `--adopt` to service install. Do that only if the old cursor,
+waiting events and conversation belong to the new program and sign-in.
 It does not copy your config or credentials into the plist, but it does record
 your `PATH` and `XDG_STATE_HOME` at install, so your agent finds the programs and the sign-in you do.
-When you sign in to a server again, the service restarts by itself.
+When you sign in to a server again, the service restarts by itself. An agent
+with OAuth access has up to 35 seconds to finish a refresh already sent during
+shutdown before its group is killed; a forced kill can still require signing
+in again.
 Launchd does not inherit your shell's environment. For an unattended login,
 use a sign-in (`"auth": "oauth"`), or a token command that works at login; environment-only tokens, variables named in
 `tokenCommandEnv`, and webhook secrets must be available to the service
-independently. Never put a token in a LaunchAgent.
+independently. Never put a token in a LaunchAgent. The service checks POSIX
+ownership and permissions; do not grant other accounts access to these files
+or their directories through macOS ACLs or shared storage.
 
 The service writes only fixed activity codes, counts and times to
 `~/Library/Application Support/mcp-event-proxy/service.log` (rotated at 256 KiB,
@@ -96,7 +105,7 @@ one previous file retained). It discards child output/error text from these logs
 Notification Center is notified when events are set aside, a subscription
 stops, a server refuses credentials, the service fails to start or run, or the
 proxy cannot safely continue because of a process or storage error. Repeated
-failure and credential notices come at most once an hour each; macOS notification settings may suppress
+failure, stopped-subscription and credential notices come at most once an hour each; macOS notification settings may suppress
 notices. Use the existing
 `status` command for detail. Uninstall does not remove queued events or logs.
 Stop the service before starting a foreground run or retrying failed events.

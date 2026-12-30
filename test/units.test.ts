@@ -472,7 +472,7 @@ test("a token command that ignores its time limit is stopped", async (t) => {
 
 test("a token command that cannot be stopped ends the proxy and is not started again", async (t) => {
   limits.termMs = limits.killMs = 200; tokenLimits.commandMs = 300; const kill = process.kill; let group = 0;
-  t.after(() => { process.kill = kill; limits.termMs = 10_000; limits.killMs = 5_000; tokenLimits.commandMs = 30_000; try { kill(-group, "SIGKILL"); } catch { /* gone */ } });
+  t.after(() => { process.kill = kill; limits.termMs = 10_000; limits.killMs = 5_000; tokenLimits.commandMs = 30_000; if (group > 1) try { kill(-group, "SIGKILL"); } catch { /* gone */ } });
   const dir = tempDir(t); const ran = join(dir, "ran");
   const tok = script(dir, "tok", `require("fs").appendFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
   const config = parseConfig({ stateDir: join(dir, "state"), servers: { s: { url: "https://x.test/mcp", tokenCommand: [tok] } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
@@ -509,4 +509,17 @@ test("a Claude answer needs a session id that is text", async (t) => {
   };
   for (const bad of [true, {}, "", null]) await assert.rejects(run(bad), /claude stopped/);
   assert.equal((await run("abc")).sessionId, "abc");
+});
+
+
+test("a 401 with a stalled body refreshes as soon as the headers arrive", { timeout: 5000 }, async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  let canceled = false, requests = 0, rejected: string | undefined;
+  globalThis.fetch = async (_url, init) => {
+    if (++requests === 1) return new Response(new ReadableStream({ cancel() { canceled = true; } }), { status: 401 });
+    return Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init!.body)).id, result: { events: [], cursor: "c" } });
+  };
+  const client = new McpClient({ url: "https://x.test/mcp", token: async (r) => { rejected = r; return r ? "new" : "old"; } });
+  assert.equal((await client.poll({ name: "n", arguments: {}, cursor: null })).cursor, "c");
+  assert.equal(rejected, "old"); assert.equal(canceled, true); assert.equal(requests, 2);
 });
