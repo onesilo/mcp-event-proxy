@@ -4,17 +4,17 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, s
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  configuredService, createManifest, installService, launchctlTimeout, notificationArguments,
+  configuredService, createManifest, installService, launchctlTimeout, notificationArguments, resolveProgram,
   paths, readManifest, manifestPath, manifestText, programArguments, plist, plistDigest, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
 import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-activity.ts";
-import { fakeServer, tempDir, until } from "./helpers.ts";
+import { fakeServer, script, tempDir, until } from "./helpers.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
 import { acquireLock, tryLock, LockHeldError } from "../src/lock.ts";
 import { readToken } from "../src/token.ts";
-import { StillRunningError } from "../src/targets/process.ts";
+import { runProcess, StillRunningError } from "../src/targets/process.ts";
 import { serviceFailure, startupFailure } from "../src/service-run.ts";
 import { parseConfig, routes } from "../src/config.ts";
 import { McpError, type McpClient } from "../src/mcp.ts";
@@ -62,7 +62,7 @@ function fixture(t: TestContext) {
   return { home, tool, e, file, config, writeConfig, calls, state };
 }
 
-test("service install/status/uninstall are idempotent, per-user and preserve event state", (t) => {
+test("service install/status/uninstall are idempotent, per-user and preserve event state", async (t) => {
   const f = fixture(t);
   if (!f) return;
   const { e, file, tool, home, state, calls } = f;
@@ -74,8 +74,8 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   assert.equal(manifest.pins.length, 2);
   for (const pin of manifest.pins) assert.equal(pin.executable, tool);
   assert.ok(manifest.node.startsWith("/"));
-  // The agent gets the person's PATH, but no relative entries.
-  assert.deepEqual(createManifest(file, { ...e, path: `${e.path}:./here:/opt/tools/bin` }).path, [e.path, "/opt/tools/bin"]);
+  // Relative entries stay relative for programs running in their own cwd.
+  assert.deepEqual(createManifest(file, { ...e, path: `${e.path}:./here:/opt/tools/bin` }).path, [e.path, "./here", "/opt/tools/bin"]);
   assert.ok(spec.includes("cli &lt;&amp;&gt;.js"));
   assert.ok(spec.includes("bin with &amp; &lt;spaces&gt;"));
   assert.ok(spec.includes("<key>RunAtLoad</key><true/>"));
@@ -103,15 +103,15 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
     assert.match(execFileSync("/usr/bin/plutil", ["-lint", "--", p.plist], { encoding: "utf8" }), /OK/);
   }
   writeFileSync(join(state, "state.json"), "stored events", { mode: 0o600 });
-  assert.equal(uninstallService(e), true);
+  assert.equal(await uninstallService(e), true);
   assert.equal(existsSync(p.plist), false);
   assert.equal(existsSync(fileForManifest), false);
   assert.equal(readFileSync(join(state, "state.json"), "utf8"), "stored events");
-  assert.equal(uninstallService(e), false);
+  assert.equal(await uninstallService(e), false);
   assert.deepEqual(serviceStatus(e), { installed: false, loaded: false, running: false });
 });
 
-test("service refuses unsafe config, root and unmanaged agents; changes require repinning", (t) => {
+test("service refuses unsafe config, root and unmanaged agents; changes require repinning", async (t) => {
   const f = fixture(t);
   if (!f) return;
   const { e, file, home, config, writeConfig } = f;
@@ -125,7 +125,7 @@ test("service refuses unsafe config, root and unmanaged agents; changes require 
   mkdirSync(dirname(p.plist), { recursive: true });
   writeFileSync(p.plist, "unmanaged", { mode: 0o600 });
   assert.throws(() => installService(file, e), /unmanaged/);
-  assert.throws(() => uninstallService(e), /unmanaged/);
+  await assert.rejects(uninstallService(e), /unmanaged/);
   assert.equal(readFileSync(p.plist, "utf8"), "unmanaged");
   // The unmanaged file is the fixture's, not the logged-in user's LaunchAgent.
   // Use a different isolated fixture directory for successful installation.
@@ -140,13 +140,13 @@ test("service refuses unsafe config, root and unmanaged agents; changes require 
   assert.throws(() => createManifest(file, e), /could not be resolved/);
 });
 
-test("a modified plist or a different loaded job is never stopped or replaced", (t) => {
+test("a modified plist or a different loaded job is never stopped or replaced", async (t) => {
   const f = fixture(t); if (!f) return; const { e, file, home, calls } = f;
   const p = paths(home); installService(file, e);
   const original = readFileSync(p.plist, "utf8");
   writeFileSync(p.plist, original.replace("<key>KeepAlive</key><true/>", "<key>KeepAlive</key><false/>"));
   assert.throws(() => installService(file, e), /unmanaged or modified/);
-  assert.throws(() => uninstallService(e), /unmanaged or modified/);
+  await assert.rejects(uninstallService(e), /unmanaged or modified/);
   assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
   writeFileSync(p.plist, original);
   const call = e.launchctl;
@@ -154,12 +154,12 @@ test("a modified plist or a different loaded job is never stopped or replaced", 
     ? { ok: true, stdout: "path = /someone/else.plist\nprogram = /bin/true\narguments = {\n/bin/true\n}\n" }
     : call(args);
   assert.throws(() => installService(file, e), /unmanaged or changed/);
-  assert.throws(() => uninstallService(e), /unmanaged or changed/);
+  await assert.rejects(uninstallService(e), /unmanaged or changed/);
   assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
   assert.equal(readFileSync(p.plist, "utf8"), original);
 });
 
-test("an attested older plist template can be reinstalled or uninstalled", (t) => {
+test("an attested older plist template can be reinstalled or uninstalled", async (t) => {
   for (const reinstall of [true, false]) {
     const f = fixture(t); if (!f) return;
     const { e, home, file, calls } = f; const p = paths(home);
@@ -188,14 +188,14 @@ test("an attested older plist template can be reinstalled or uninstalled", (t) =
       assert.equal(readFileSync(p.plist, "utf8"), plist(current, currentFile));
       assert.equal(installService(file, e).changed, false);
     }
-    assert.equal(uninstallService(e), true);
+    assert.equal(await uninstallService(e), true);
     assert.equal(existsSync(oldFile), false);
     assert.equal(existsSync(p.plist), false);
     assert.deepEqual(serviceStatus(e), { installed: false, loaded: false, running: false });
   }
 });
 
-test("a pre-release manifest with the original exact template migrates on reinstall", (t) => {
+test("a pre-release manifest with the original exact template migrates on reinstall", async (t) => {
   const f = fixture(t); if (!f) return;
   const { e, home, file } = f; const p = paths(home);
   const old = createManifest(file, e); delete old.plistDigest;
@@ -209,7 +209,7 @@ test("a pre-release manifest with the original exact template migrates on reinst
   assert.equal(installService(file, e).changed, true);
   assert.match(readManifest(e).plistDigest!, /^[a-f0-9]{64}$/);
   assert.equal(existsSync(oldFile), false);
-  assert.equal(uninstallService(e), true);
+  assert.equal(await uninstallService(e), true);
 });
 
 test("interrupted publication leaves the previous plist referring to its own generation", (t) => {
@@ -273,7 +273,77 @@ test("service pins stable executable symlinks, validates upgrades and picks only
   assert.throws(() => configuredService(manifest, e), /EACCES|permission denied/i);
 });
 
-test("install waits for launchd to unload, and refuses replacing files on a stuck or uncertain job", (t) => {
+test("relative PATH and symlink-parent paths resolve as the filesystem sees them", (t) => {
+  const f = fixture(t); if (!f) return; const { home, e, file } = f;
+  const base = join(home, "base"), child = join(base, "child");
+  mkdirSync(child, { recursive: true });
+  const program = join(base, "runner");
+  writeFileSync(program, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(join(home, "runner"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  symlinkSync(child, join(home, "link"));
+  for (const chosen of [resolveProgram("runner", home, "link/.."), resolveProgram("link/../runner", home, "")]) {
+    assert.equal(chosen, home + "/link/../runner");
+    assert.equal(realpathSync.native(chosen), program);
+    assert.equal(statSync(chosen).ino, statSync(program).ino);
+  }
+  assert.equal(resolveProgram("runner", home, ""), home + "/runner");
+  const old = join(home, "cli-v1"), next = join(home, "cli-v2"), stable = join(home, "cli-link");
+  writeFileSync(old, ""); writeFileSync(next, ""); symlinkSync(old, stable);
+  e.cli = stable; assert.equal(createManifest(file, e).cli, stable);
+  rmSync(stable); symlinkSync(next, stable); rmSync(old);
+  assert.equal(createManifest(file, e).cli, stable);
+});
+
+test("same-length config edit preserving mtime still reloads", async (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, calls } = f;
+  const fixed = new Date(1_700_000_000_000);
+  utimesSync(file, fixed, fixed); installService(file, e);
+  const old = readManifest(e), st = statSync(file), text = readFileSync(file, "utf8");
+  await new Promise((r) => setTimeout(r, 20));
+  writeFileSync(file, text.replace("SECRET-ARGUMENT", "CHANGE-ARGUMENT")); utimesSync(file, fixed, fixed);
+  assert.equal(statSync(file).mtimeMs, st.mtimeMs); assert.equal(statSync(file).size, st.size);
+  assert.notEqual(createManifest(file, e).configStamp, old.configStamp);
+  assert.equal(installService(file, e).changed, true);
+  assert.equal(calls.filter((a) => a[0] === "bootout").length, 1);
+});
+
+test("uninstall retains approved pins and the next install requires adoption", async (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, home, state } = f;
+  installService(file, e);
+  assert.equal(await uninstallService(e), true);
+  assert.ok(existsSync(join(state, "service-pins.json")));
+  const alternate = join(home, "alternate"); mkdirSync(alternate);
+  writeFileSync(join(alternate, "agent"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  e.path = alternate + ":" + e.path;
+  assert.throws(() => installService(file, e), /--adopt/);
+  assert.equal(installService(file, e, true).changed, true);
+  assert.ok(readManifest(e).pins.every((p) => p.executable === join(alternate, "agent")));
+  assert.equal(await uninstallService(e), true);
+});
+
+test("uninstall stops recorded leftover work and refuses to report success while the state is locked", async (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, home, state } = f;
+  installService(file, e);
+  const lock = acquireLock(state);
+  try { await assert.rejects(uninstallService(e), /already running/); }
+  finally { lock(); }
+  assert.ok(existsSync(paths(home).plist), "installation retained when cleanup was not proven");
+  const pidFile = join(state, "old.pid"), started = join(home, "started");
+  const command = script(home, "leftover", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
+  const stop = new AbortController();
+  const run = runProcess(command, [], { cwd: home, pidFile, signal: stop.signal, input: "" });
+  run.catch(() => {}); t.after(async () => { stop.abort(); await run.catch(() => {}); });
+  await until(() => existsSync(started), "synthetic leftover started");
+  const { pid } = JSON.parse(readFileSync(pidFile, "utf8"));
+  writeFileSync(pidFile + ".prompt", "private old prompt", { mode: 0o600 });
+  assert.equal(await uninstallService(e), true);
+  await run;
+  assert.throws(() => process.kill(pid, 0), /ESRCH/);
+  assert.equal(existsSync(pidFile), false); assert.equal(existsSync(pidFile + ".prompt"), false);
+  assert.equal(existsSync(paths(home).plist), false);
+});
+
+test("install waits for launchd to unload, and refuses replacing files on a stuck or uncertain job", async (t) => {
   const f = fixture(t);
   if (!f) return;
   const { e, file, home, config, writeConfig } = f;
@@ -309,7 +379,7 @@ test("install waits for launchd to unload, and refuses replacing files on a stuc
   assert.equal(readFileSync(activeFile, "utf8"), manifest);
   assert.equal(readFileSync(p.plist, "utf8"), spec);
   unknown = true;
-  assert.throws(() => uninstallService(e), /determine service status/);
+  await assert.rejects(uninstallService(e), /determine service status/);
   assert.equal(readFileSync(activeFile, "utf8"), manifest);
   assert.equal(readFileSync(p.plist, "utf8"), spec);
 });
@@ -644,10 +714,10 @@ test("only launchctl's own answer for a missing job counts as missing", { skip: 
   assert.equal(e.launchctl(["print", "gui/99999/com.example.none-such"]).uncertain, true);
 });
 
-test("one install or uninstall at a time, and a manifest that is a pipe is refused at once", (t) => {
+test("one install or uninstall at a time, and a manifest that is a pipe is refused at once", async (t) => {
   const f = fixture(t); if (!f) return; const p = paths(f.home); mkdirSync(p.dir, { recursive: true, mode: 0o700 });
   const release = tryLock(p.dir, "manage.lock")!;
-  assert.throws(() => installService(f.file, f.e), /Another service/); assert.throws(() => uninstallService(f.e), /Another service/);
+  assert.throws(() => installService(f.file, f.e), /Another service/); await assert.rejects(uninstallService(f.e), /Another service/);
   release(); assert.equal(f.calls.some((c) => c[0] === "bootstrap"), false); assert.equal(installService(f.file, f.e).changed, true);
   const generation = manifestPath(f.home, readManifest(f.e));
   rmSync(generation); execFileSync("mkfifo", ["-m", "600", generation]);

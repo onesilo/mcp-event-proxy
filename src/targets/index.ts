@@ -48,7 +48,9 @@ class WebhookTarget implements Target {
       headers["webhook-signature"] = `v1,${createHmac("sha256", key).update(`${id}.${at}.${payload}`).digest("base64")}`;
     }
     const response = await fetch(this.config.url, { method: "POST", headers, body: payload, redirect: "error", signal: ctx.signal });
-    await response.body?.cancel();
+    // An observed response status is enough. Discarding a broken response
+    // body must not turn an already accepted delivery into a retry.
+    void response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`the webhook answered HTTP ${response.status}`);
     return {};
   }

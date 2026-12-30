@@ -19,7 +19,7 @@ An event can be handled twice, for example if the computer stops in the middle o
 
 ## Set up
 
-Needs Node 22.18 or later, on macOS or Linux. For Claude Code: version 2.1.259 or later, signed in from a terminal.
+Needs Node 22.18 or later, on macOS or Linux. For Claude Code: version 2.1.283 or later, signed in from a terminal (the [CLI reference](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) supports append-system-prompt-file in print mode; 2.1.283 explicitly documents the file form).
 
 ```bash
 npm install && npm run build
@@ -86,6 +86,8 @@ If reinstall resolves the same configured command to a different executable or
 a token command to a different working folder, it refuses to continue unless
 you explicitly add `--adopt` to service install. Do that only if the old cursor,
 waiting events and conversation belong to the new program and sign-in.
+Approved pins remain in the private event-state directory after uninstall.
+Uninstall the existing service first if changing its state directory.
 The installed plist is attested by its private generation manifest, so updating
 the program's launch template does not turn its own older job into an unmanaged
 one. A hand-edited plist is refused. Reinstall the pre-release service before
@@ -148,7 +150,7 @@ Add `--config /path/to/config.json` to that command if your config is not in the
 | `command` | JSON on stdin | The program exits with code 0 |
 | `webhook` | A POST, signed as [Standard Webhooks](https://www.standardwebhooks.com/) if you set `secretEnv` | The answer is a 2xx |
 
-A webhook only proves that the other side accepted the event, not that an agent acted on it.
+A webhook only proves that the other side accepted the event, not that an agent acted on it. Command and webhook payloads use the prototype's `earlierRuns` field, counting every earlier start including interrupted runs; it is not the old one-based retry-attempt field.
 
 ## Security
 

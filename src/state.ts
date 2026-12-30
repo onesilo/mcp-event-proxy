@@ -191,7 +191,7 @@ export class State {
 
   /** Epoch ms when a run is allowed again, or 0 for now. */
   runAllowedAt(target: string, perHour: number, now: number): number {
-    const recent = (this.data.runs[target] ?? []).filter((t) => t > now - HOUR && t <= now + HOUR);
+    const recent = (this.data.runs[target] ?? []).filter((t) => t > now - HOUR && t <= now + HOUR).sort((a, b) => a - b);
     return recent.length < perHour ? 0 : recent[recent.length - perHour]! + HOUR;
   }
 

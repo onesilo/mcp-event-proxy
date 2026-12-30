@@ -48,7 +48,7 @@ async function main(): Promise<void> {
       console.log(result.changed ? "Service installed and loaded." : "Service is already installed.");
       if (result.environmentWarning) console.log("The login service does not inherit shell secrets; make sure tokenEnv, tokenCommandEnv and webhook secretEnv credentials are available at login.");
     } else if (argument === "uninstall") {
-      console.log(uninstallService() ? "Service stopped and removed. Event state and logs kept." : "Service is not installed.");
+      console.log(await uninstallService() ? "Service stopped and removed. Event state and logs kept." : "Service is not installed.");
     } else if (argument === "status") {
       const status = serviceStatus();
       console.log(`Service: ${status.installed ? "installed" : "not installed"}; ${status.loaded ? (status.running ? "running" : "loaded") : "not loaded"}.`);

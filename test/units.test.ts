@@ -55,6 +55,32 @@ test("claude gets the events on stdin and continues its session", async (t) => {
   assert.equal(flag("--setting-sources"), "");
 });
 
+test("Claude's system prompt stays out of argv and its private file is removed", async (t) => {
+  const dir = tempDir(t); const capture = join(dir, "prompt-call.json"), pidFile = join(dir, "agent.pid");
+  const instruction = "PRIVATE SYSTEM INSTRUCTION";
+  const bin = script(dir, "claude", `const fs=require("fs");const args=process.argv.slice(2);const path=args[args.indexOf("--append-system-prompt-file")+1];fs.writeFileSync(${JSON.stringify(capture)},JSON.stringify({args,path,text:fs.readFileSync(path,"utf8"),mode:fs.statSync(path).mode&511,input:fs.readFileSync(0,"utf8")}));console.log(JSON.stringify({type:"result",subtype:"success",session_id:"new",is_error:false}))`);
+  await createTarget(claude(bin, dir, { prompt: instruction })).run([event({ text: "outside" })], { target: "c", pidFile, signal });
+  const call = JSON.parse(readFileSync(capture, "utf8"));
+  assert.ok(call.text.includes(instruction)); assert.equal(call.mode, 0o600);
+  assert.ok(!call.args.join(" ").includes(instruction)); assert.ok(!call.input.includes(instruction));
+  assert.ok(call.input.includes("outside")); assert.equal(existsSync(call.path), false);
+  const bad = script(dir, "bad", "process.exit(1)");
+  await assert.rejects(createTarget(claude(bad, dir, { prompt: instruction })).run([event()], { target: "c", pidFile, signal }));
+  assert.equal(existsSync(pidFile + ".prompt"), false);
+});
+
+test("webhook acceptance follows response status even if discarding its body fails", async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  const target = createTarget(parseConfig({ servers: { s: { url: "https://example.test/mcp" } }, targets: { w: { type: "webhook", url: "https://example.test" } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "w" }] }).targets.w!);
+  let status = 200;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    cancel() { throw new Error("body unavailable"); },
+  }), { status });
+  assert.deepEqual(await target.run([event()], { target: "w", signal }), {});
+  status = 503;
+  await assert.rejects(target.run([event()], { target: "w", signal }), /HTTP 503/);
+});
+
 test("a deleted session starts a new one; an error result is a failure even with exit code 0", async (t) => {
   const dir = tempDir(t);
   const gone = script(dir, "gone", `if(process.argv.includes("--resume")){console.error("No conversation found with session ID: old");process.exit(1)}console.log(JSON.stringify({type:"result",subtype:"success",session_id:"fresh",is_error:false}))`);
@@ -522,4 +548,12 @@ test("a 401 with a stalled body refreshes as soon as the headers arrive", { time
   const client = new McpClient({ url: "https://x.test/mcp", token: async (r) => { rejected = r; return r ? "new" : "old"; } });
   assert.equal((await client.poll({ name: "n", arguments: {}, cursor: null })).cursor, "c");
   assert.equal(rejected, "old"); assert.equal(canceled, true); assert.equal(requests, 2);
+});
+
+
+test("a backward clock adjustment uses the earliest expiry of retained runs", (t) => {
+  const state = new State(join(tempDir(t), "state.json"));
+  const at = 1e12;
+  state.startRun("t", [], at + 1_800_000); state.startRun("t", [], at);
+  assert.equal(state.runAllowedAt("t", 2, at), at + 3_600_000);
 });

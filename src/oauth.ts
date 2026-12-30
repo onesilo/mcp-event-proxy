@@ -18,7 +18,8 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const REFRESH_AHEAD_MS = 5 * 60_000;
 export const limits = { loginMs: 5 * 60_000, lockMs: 60_000, askMs: 3000 };
 
-interface Client { id: string; secret?: string; redirectUri: string }
+type ClientAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
+interface Client { id: string; secret?: string; redirectUri: string; authMethod?: ClientAuthMethod }
 
 interface Credentials {
   version: 1;
@@ -156,7 +157,7 @@ export class OAuth {
         grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: verifier, resource,
       });
       if ("error" in answer) {
-        if (REFUSED_CLIENT.has(answer.error)) await this.refuseClient(client);
+        if (REFUSED_CLIENT.has(answer.error)) await this.refuseClient(client, before, issuer);
         throw new SignInError(`the server refused the sign-in (${answer.error})`);
       }
       const signedIn: Credentials = {
@@ -181,10 +182,10 @@ export class OAuth {
   }
 
   /** Unless another login replaced it meanwhile. */
-  private refuseClient(client: Client): Promise<void> {
+  private refuseClient(client: Client, before: string | undefined, issuer: string): Promise<void> {
     return this.locked(async () => {
       const now = this.load();
-      if (now?.client.id === client.id) this.save({ ...now, clientRefused: true });
+      if (now?.client.id === client.id && now.signIn === before && now.issuer === issuer) this.save({ ...now, clientRefused: true });
     });
   }
 
@@ -201,13 +202,18 @@ export class OAuth {
 
   private async revoke(c: Credentials): Promise<boolean> {
     if (!c.revocationEndpoint) return false;
-    try {
-      const { ok } = await post(this.trust.check(c.revocationEndpoint, "revocation endpoint"), {
-        ...(c.refreshToken ? { token: c.refreshToken, token_type_hint: "refresh_token" } : { token: c.accessToken, token_type_hint: "access_token" }),
-        ...clientParams(c.client),
-      });
-      return ok;
-    } catch { return false; }
+    const revokeOne = async (token: string, hint: string): Promise<boolean> => {
+      try {
+        const { ok } = await post(this.trust.check(c.revocationEndpoint!, "revocation endpoint"),
+          { token, token_type_hint: hint }, c.client);
+        return ok;
+      } catch { return false; }
+    };
+    // A server may revoke a refresh token without ending its access token.
+    // Attempt both independently, even if the first one fails.
+    const refreshEnded = c.refreshToken ? await revokeOne(c.refreshToken, "refresh_token") : true;
+    const accessEnded = await revokeOne(c.accessToken, "access_token");
+    return refreshEnded && accessEnded;
   }
 
   private needsLogin(why: string): McpError {
@@ -367,15 +373,33 @@ async function register(url: string, redirectUri: string, scope?: string): Promi
   });
   const body = await response.json().catch(() => ({})) as Json;
   if (!response.ok || typeof body.client_id !== "string") throw new SignInError(`the server did not register this app (HTTP ${response.status})`);
-  return { id: body.client_id, redirectUri, ...(typeof body.client_secret === "string" ? { secret: body.client_secret } : {}) };
+  const secret = typeof body.client_secret === "string" && body.client_secret ? body.client_secret : undefined;
+  // Some older registration responses omit the method (including One Silo).
+  // Preserve their previous convention, but never disregard an explicit value.
+  const method = body.token_endpoint_auth_method === undefined ? (secret ? "client_secret_post" : "none") : body.token_endpoint_auth_method;
+  if (method !== "none" && method !== "client_secret_post" && method !== "client_secret_basic") {
+    throw new SignInError("the server registered an unsupported token endpoint authentication method");
+  }
+  if (method !== "none" && !secret) throw new SignInError("the registered client authentication method requires a secret");
+  return { id: body.client_id, redirectUri, authMethod: method, ...(method !== "none" ? { secret } : {}) };
 }
 
-const clientParams = (c: Client) => ({ client_id: c.id, ...(c.secret ? { client_secret: c.secret } : {}) });
+/** RFC 6749 section 2.3.1: form-encode each Basic credential before joining with a colon. */
+function formValue(value: string): string { return new URLSearchParams({ v: value }).toString().slice(2); }
 
-async function post(url: string, form: Record<string, string>): Promise<{ ok: boolean; status: number; body: Json }> {
+async function post(url: string, form: Record<string, string>, client: Client): Promise<{ ok: boolean; status: number; body: Json }> {
+  const method = client.authMethod ?? (client.secret ? "client_secret_post" : "none");
+  const headers: Record<string, string> = { accept: "application/json" };
+  const bodyForm = new URLSearchParams(form);
+  if (method === "none") bodyForm.set("client_id", client.id);
+  else if (method === "client_secret_post" && client.secret) {
+    bodyForm.set("client_id", client.id); bodyForm.set("client_secret", client.secret);
+  } else if (method === "client_secret_basic" && client.secret) {
+    headers.authorization = `Basic ${Buffer.from(`${formValue(client.id)}:${formValue(client.secret)}`).toString("base64")}`;
+  } else throw new SignInError("the saved client authentication method is unsupported or missing its secret; sign in again");
   const response = await fetch(url, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: { accept: "application/json" }, body: new URLSearchParams(form),
+    headers, body: bodyForm,
   });
   const body = await response.json().catch(() => undefined) as unknown;
   return { ok: response.ok, status: response.status, body: typeof body === "object" && body !== null ? body as Json : {} };
@@ -393,7 +417,7 @@ const REFUSED_CLIENT = new Set(["invalid_client", "unauthorized_client"]);
 const errorCode = (value: unknown): string | undefined => typeof value === "string" && ERROR_CODES.has(value) ? value : undefined;
 
 async function tokenRequest(url: string, client: Client, form: Record<string, string>): Promise<Tokens | { error: string }> {
-  const { ok, status, body } = await post(url, { ...form, ...clientParams(client) });
+  const { ok, status, body } = await post(url, form, client);
   if (!ok) return { error: errorCode(body.error) ?? `HTTP ${status}` };
   if (typeof body.access_token !== "string" || !body.access_token || String(body.token_type).toLowerCase() !== "bearer") {
     return { error: "no bearer token in the answer" };

@@ -230,7 +230,7 @@ function target(value: unknown, at: string): TargetConfig {
   }
 }
 
-/** They are one argument of a command, and Linux allows 128 KiB for one. */
+/** Keep instructions bounded even though they are sent through a private file. */
 function instructions(v: unknown, at: string): string {
   const s = str(v, at);
   if (Buffer.byteLength(s) > 100_000) fail(`${at} is longer than 100 kB; put the details in a file in the target's folder and tell the agent to read it`);
@@ -273,7 +273,7 @@ function argv(v: unknown, at: string): string[] {
   if (!parts.length) fail(`${at} must name a program`);
   return [program(parts[0], `${at}[0]`), ...parts.slice(1)];
 }
-function program(v: unknown, at: string): string { const s = str(v, at); return s.startsWith("~/") ? path(s, at) : s; }
+function program(v: unknown, at: string): string { const s = str(v, at); return s.startsWith("~/") ? homedir() + "/" + s.slice(2) : s; }
 function path(v: unknown, at: string): string {
   const s = str(v, at);
   const full = s === "~" ? homedir() : s.startsWith("~/") ? join(homedir(), s.slice(2)) : s;

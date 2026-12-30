@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { readPrivate } from "../files.ts";
 
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
@@ -105,7 +106,7 @@ function stat(pid: number | string): string[] {
 export const processTable = {
   read(): [group: number, state: string][] {
     if (process.platform !== "linux") {
-      return execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 })
+      return execFileSync("/bin/ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 })
         .trim().split("\n").map((line) => { const [group, state] = line.trim().split(/\s+/); return [Number(group), state ?? ""]; });
     }
     return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((name) => { const [state, , group] = stat(name); return [Number(group), state ?? ""]; });
@@ -185,7 +186,7 @@ function startedAt(pid: number): string {
   // Clock ticks since boot. `ps` would convert them with the current clock.
   if (process.platform === "linux") return stat(pid)[19] ?? "";
   try {
-    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
     }).trim();
   }
@@ -236,4 +237,16 @@ export async function stopLeftover(file: string): Promise<boolean> {
   }
   rmSync(file, { force: true });
   return found;
+}
+
+
+/** The caller must hold the state lock. Stop every recorded group before
+ * retiring temporary prompt files or starting any new work. */
+export async function stopLeftovers(dir: string, stopped?: (name: string) => void): Promise<void> {
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".pid"))) {
+    if (await stopLeftover(join(dir, file))) stopped?.(decodeURIComponent(file.slice(0, -4)));
+  }
+  // A crash can leave a private prompt before a PID is recorded or after the
+  // note is removed. Once all groups are confirmed stopped, it is safe to remove.
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".pid.prompt"))) rmSync(join(dir, file), { force: true });
 }

@@ -8,7 +8,8 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { removeFile, syncDir } from "./files.ts";
-import { tryLock } from "./lock.ts";
+import { acquireLock, tryLock } from "./lock.ts";
+import { stopLeftovers } from "./targets/process.ts";
 import { parseConfig } from "./config.ts";
 
 export const SERVICE_LABEL = "com.onesilo.mcp-event-proxy";
@@ -173,8 +174,14 @@ function readPrivate(file: string, uid: number): string {
   } finally { closeSync(fd); }
 }
 
+/** Unlike path.resolve/join, preserve .. until the filesystem follows any symlink. */
+function absoluteEntry(cwd: string, file: string): string {
+  return !file ? cwd : isAbsolute(file) ? file : `${cwd}/${file}`;
+}
+
 function executable(file: string): string {
-  const absolute = resolve(file);
+  if (!isAbsolute(file)) throw new Error("Not an absolute executable entry point.");
+  const absolute = file;
   // Keep the approved absolute entry point (e.g. a Homebrew or Claude
   // symlink), not the versioned target that can disappear during updates.
   if (!statSync(absolute).isFile()) throw new Error("Not an executable file.");
@@ -184,10 +191,10 @@ function executable(file: string): string {
 
 /** Resolve the executable, not command arguments, while the installer has its normal PATH. */
 export function resolveProgram(program: string, cwd: string, path: string): string {
-  if (program.includes("/")) return executable(resolve(cwd, program));
+  if (program.includes("/")) return executable(absoluteEntry(cwd, program));
   for (const dir of path.split(delimiter)) {
-    if (!isAbsolute(dir)) continue; // never search an implicit working directory
-    try { return executable(join(dir, program)); } catch { /* next PATH entry */ }
+    // Relative and empty PATH entries are evaluated in the command's cwd.
+    try { return executable(`${absoluteEntry(cwd, dir)}/${program}`); } catch { /* next PATH entry */ }
   }
   throw new Error("A configured program could not be resolved. Install it or use its absolute path.");
 }
@@ -196,12 +203,11 @@ function nodeProgram(e: ServiceEnvironment): string {
   const running = executable(e.node);
   // A different Node first in PATH is not what this CLI was tested with.
   // Prefer a stable PATH entry only when it resolves to our current Node.
-  const actual = realpathSync(running);
+  const actual = realpathSync.native(running);
   for (const dir of e.path.split(delimiter)) {
-    if (!isAbsolute(dir)) continue;
     try {
-      const candidate = executable(join(dir, "node"));
-      if (realpathSync(candidate) === actual) return candidate;
+      const candidate = executable(`${absoluteEntry(e.cwd, dir)}/node`);
+      if (realpathSync.native(candidate) === actual) return candidate;
     } catch { /* next PATH entry */ }
   }
   return running;
@@ -225,7 +231,7 @@ function pinCommands(config: Config, e: ServiceEnvironment): Pin[] {
 
 function configStamp(file: string, e: ServiceEnvironment): string {
   const st = ownedFile(file, e.uid);
-  return `${st.ino}:${st.size}:${st.mtimeMs}`;
+  return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
 }
 
 function loadPrivateConfig(file: string, e: ServiceEnvironment): Config {
@@ -240,13 +246,13 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
   const stamp = configStamp(configPath, e);
   const config = loadPrivateConfig(configPath, e);
   if (configStamp(configPath, e) !== stamp) throw new Error("Configuration changed while installing. Try again.");
-  const cli = realpathSync(e.cli);
+  const cli = absoluteEntry(e.cwd, e.cli);
   if (!statSync(cli).isFile()) throw new Error("Install the built CLI before installing the service.");
   ensureLocalState(config.stateDir, e);
   const manifest: Manifest = {
     version: 1, configPath, configStamp: stamp, stateDir: config.stateDir,
     node: nodeProgram(e), cli, pins: pinCommands(config, e),
-    path: e.path.split(delimiter).filter(isAbsolute),
+    path: e.path.split(delimiter),
     stateHome: e.stateHome ?? join(e.home, ".local", "state"),
   };
   // The manifest's own digest determines its filename. Normalize that one
@@ -466,14 +472,42 @@ function bootout(e: ServiceEnvironment, active: Installation): void {
 }
 
 /** One install or uninstall at a time: each looks at the job first and changes files after. */
-function managing<T>(e: ServiceEnvironment, work: () => T): T {
+function managementLock(e: ServiceEnvironment): () => void {
   checkGui(e);
   const { dir } = paths(e.home);
   ensureDirectory(dir, e.uid);
   if (!e.localDirectory(dir)) throw new Error("The management lock requires a local filesystem.");
   const release = tryLock(dir, "manage.lock");
   if (!release) throw new Error("Another service install or uninstall is running.");
+  return release;
+}
+
+function managing<T>(e: ServiceEnvironment, work: () => T): T {
+  const release = managementLock(e);
   try { return work(); } finally { release(); }
+}
+
+// The service is removable, but its event state intentionally survives. Keep
+// the user's last approved resolution with that state, not the LaunchAgent.
+function approvedPinsFile(dir: string): string { return join(dir, "service-pins.json"); }
+
+function approvedPins(dir: string, e: ServiceEnvironment): Pin[] {
+  ensureLocalState(dir, e);
+  const file = approvedPinsFile(dir);
+  if (!optionalStat(file)) return [];
+  const saved = JSON.parse(readPrivate(file, e.uid)) as { version?: number; pins?: unknown[] };
+  if (saved.version !== 1 || !Array.isArray(saved.pins) || saved.pins.some((p) => {
+    const pin = p as Partial<Pin> | null;
+    return !pin || !["target", "token"].includes(pin.kind ?? "") || typeof pin.name !== "string"
+      || typeof pin.configured !== "string" || typeof pin.cwd !== "string" || !isAbsolute(pin.cwd)
+      || typeof pin.executable !== "string" || !isAbsolute(pin.executable);
+  })) throw new Error("Invalid saved service pins.");
+  return saved.pins as Pin[];
+}
+
+function rememberPins(manifest: Manifest, e: ServiceEnvironment): void {
+  ensureLocalState(manifest.stateDir, e);
+  writePrivate(approvedPinsFile(manifest.stateDir), JSON.stringify({ version: 1, pins: manifest.pins }) + "\n", e.uid);
 }
 
 export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
@@ -495,17 +529,26 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
   const data = manifestText(manifest);
   const spec = plist(manifest, file);
   if (plistDigest(spec, file) !== manifest.plistDigest) throw new Error("Could not attest the service plist.");
-  if (active?.file === file && active.spec === spec && job.ok) return { changed: false, environmentWarning };
+  if (active && active.manifest.stateDir !== manifest.stateDir) {
+    throw new Error("Uninstall the old service before changing its state directory.");
+  }
+  if (active?.file === file && active.spec === spec && job.ok) {
+    // Backfill the retained record for installations from before pin retention.
+    rememberPins(manifest, e);
+    return { changed: false, environmentWarning };
+  }
+  const priorPins = active?.manifest.pins ?? approvedPins(manifest.stateDir, e);
   // Routes use the written config to stay compatible with foreground runs.
   // If reinstall resolves an unchanged bare command somewhere else, ask
   // before carrying its old cursor, queue or conversation into that program.
-  if (active && !adopt && manifest.pins.some((pin) => {
-    const old = active.manifest.pins.find((p) => p.kind === pin.kind && p.name === pin.name && p.configured === pin.configured);
+  if (!adopt && manifest.pins.some((pin) => {
+    const old = priorPins.find((p) => p.kind === pin.kind && p.name === pin.name && p.configured === pin.configured);
     return old && (old.executable !== pin.executable || (pin.kind === "token" && old.cwd !== pin.cwd));
   })) {
     throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");
   }
   if (active) bootout(e, active);
+  rememberPins(manifest, e);
   if (optionalStat(file)) readManifestFile(e, file);
   else writePrivate(file, data, e.uid);
   // Publish the plist only after its referenced immutable manifest is durable.
@@ -518,11 +561,12 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
   return { changed: true, environmentWarning };
 }
 
-export function uninstallService(e = serviceEnvironment()): boolean {
-  return managing(e, () => uninstall(e));
+export async function uninstallService(e = serviceEnvironment()): Promise<boolean> {
+  const release = managementLock(e);
+  try { return await uninstall(e); } finally { release(); }
 }
 
-function uninstall(e: ServiceEnvironment): boolean {
+async function uninstall(e: ServiceEnvironment): Promise<boolean> {
   const p = paths(e.home);
   const active = installation(e);
   const job = loadedJob(e);
@@ -531,10 +575,18 @@ function uninstall(e: ServiceEnvironment): boolean {
   ensureDirectory(p.dir, e.uid);
   ensureDirectory(dirname(p.plist), e.uid, false);
   bootout(e, active);
-  // The job's file first, and for good: after a power cut it must not load again.
-  removeFile(p.plist);
-  removeFile(active.file);
-  return true; // logs and event state are retained
+  // launchd can have lost the proxy before it cleaned up its detached agent.
+  // Hold the same lock as the foreground and service until cleanup is proven.
+  ensureLocalState(active.manifest.stateDir, e);
+  const release = acquireLock(active.manifest.stateDir);
+  try {
+    await stopLeftovers(active.manifest.stateDir);
+    rememberPins(active.manifest, e);
+    // The job's file first, and for good: after a power cut it must not load again.
+    removeFile(p.plist);
+    removeFile(active.file);
+    return true; // logs, event state and approved pins are retained
+  } finally { release(); }
 }
 
 export function serviceStatus(e = serviceEnvironment()): { installed: boolean; loaded: boolean; running: boolean } {

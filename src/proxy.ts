@@ -1,10 +1,9 @@
-import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
 import { SignInChangedError } from "./oauth.ts";
 import { type State, StorageError } from "./state.ts";
-import { StillRunningError, stopLeftover } from "./targets/process.ts";
+import { StillRunningError, stopLeftovers } from "./targets/process.ts";
 import { withSignIns } from "./token.ts";
 import type { Route, Target } from "./types.ts";
 import { waitForPoll, type PollWake, type ServiceActivity } from "./service-activity.ts";
@@ -69,9 +68,7 @@ export class Proxy {
     failed.signal.addEventListener("abort", () => { setTimeout(() => late.abort(), this.o.finishMs ?? 30_000).unref(); });
     const delivery = AbortSignal.any([outer, late.signal]);
     // Also for targets that are no longer used: their events may be queued for another one.
-    for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
-      if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
-    }
+    await stopLeftovers(this.o.config.stateDir, (name) => this.o.log("warn", `${name}: stopped a run left over from before a crash`));
     if (signal.aborted) return;
     const lost = this.o.state.reconcile(this.routes);
     if (lost) {

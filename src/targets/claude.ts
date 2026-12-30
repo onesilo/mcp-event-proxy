@@ -1,3 +1,6 @@
+import { closeSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ClaudeTargetConfig } from "../config.ts";
 import { buildPrompt } from "../prompt.ts";
 import type { QueuedEvent, Target, TargetContext, TargetResult } from "../types.ts";
@@ -24,8 +27,23 @@ export class ClaudeTarget implements Target {
   private async attempt(events: QueuedEvent[], resume: string | undefined, ctx: TargetContext): Promise<Attempt> {
     const c = this.config;
     const { system, input } = buildPrompt(c.prompt, events);
-    const run = await runProcess(c.command, [...claudeArgs(c), "--append-system-prompt", system, ...(resume ? ["--resume", resume] : [])],
-      { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
+    // Keep trusted instructions separate from event data, without exposing
+    // the instructions themselves in a process listing. The normal worker
+    // has a private state dir and clears crash leftovers on its next start.
+    const scratch = ctx.pidFile ? undefined : mkdtempSync(join(tmpdir(), "mcp-event-prompt-"));
+    const prompt = ctx.pidFile ? ctx.pidFile + ".prompt" : join(scratch!, "prompt");
+    let created = false;
+    let run;
+    try {
+      const fd = openSync(prompt, "wx", 0o600);
+      created = true;
+      try { writeFileSync(fd, system, "utf8"); } finally { closeSync(fd); }
+      run = await runProcess(c.command, [...claudeArgs(c), "--append-system-prompt-file", prompt, ...(resume ? ["--resume", resume] : [])],
+        { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
+    } finally {
+      if (created) rmSync(prompt, { force: true });
+      if (scratch) rmSync(scratch, { recursive: true, force: true });
+    }
     let output: ClaudeOutput | undefined;
     try { output = JSON.parse(run.stdout) as ClaudeOutput; } catch { /* reported below */ }
     // Anything but the full success answer means the events are tried again.
