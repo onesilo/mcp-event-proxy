@@ -1,17 +1,44 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** Replace a file in one step, readable only by this user. After a crash it holds the old or the new content. */
 export function saveJson(file: string, data: unknown): void {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
+  // A new name each time, so nobody can have put a link in its place.
+  const tmp = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(fd, JSON.stringify(data));
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
-  renameSync(tmp, file);
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(data));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(tmp, file);
+  } catch (err) { rmSync(tmp, { force: true }); throw err; }
   // The rename itself must reach the disk too.
   const dir = openSync(dirname(file), "r");
   try { fsyncSync(dir); } finally { closeSync(dir); }
+}
+
+/** Make a directory for secrets, and refuse one that others can use. */
+export function privateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
+    throw new Error(`${dir} must be a directory that is yours alone (chmod 700)`);
+  }
+}
+
+/** Read a file of secrets. Undefined when there is none; an error when others could have read or written it. */
+export function readPrivate(file: string): string | undefined {
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw err; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
+      throw new Error(`${file} must be a file that is yours alone (chmod 600)`);
+    }
+    return readFileSync(fd, "utf8");
+  } finally { closeSync(fd); }
 }

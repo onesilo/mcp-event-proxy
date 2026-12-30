@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { createServer } from "node:http";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { parseConfig } from "../src/config.ts";
+import { parseConfig, routes } from "../src/config.ts";
 import { tryLock } from "../src/lock.ts";
 import { McpClient } from "../src/mcp.ts";
 import { limits, OAuth } from "../src/oauth.ts";
-import { tempDir } from "./helpers.ts";
+import { Proxy, SignInChangedError } from "../src/proxy.ts";
+import { State } from "../src/state.ts";
+import { fakeServer, tempDir } from "./helpers.ts";
 
 /** An MCP server and its authorization server, with refresh tokens that work once. */
 async function authServer(t: TestContext) {
@@ -100,6 +102,9 @@ test("signing in gives a token the server accepts, saved for this user only", as
   assert.equal(statSync(file(dir)).mode & 0o777, 0o600);
   // Signing in again is the same app for the server, so the same connection.
   await oauth.login(browser(s)); assert.equal(s.clients.size, 1); assert.equal(await oauth.token(), "access-2");
+  // It is still the same sign-in. After signing out it is another one.
+  const id = oauth.signIn(); assert.ok(id); await oauth.login(browser(s)); assert.equal(oauth.signIn(), id);
+  await oauth.logout(); assert.equal(oauth.signIn(), undefined); await oauth.login(browser(s)); assert.notEqual(oauth.signIn(), id);
   // Saved credentials are never used for another address.
   await assert.rejects(new OAuth("s", "https://elsewhere.test/mcp", dir).token(), /not signed in/);
 });
@@ -115,9 +120,9 @@ test("a sign-in that is not for us is refused", async (t) => {
   s.resource = `${s.origin}/mc`; await assert.rejects(oauth().login(never), /another resource/);
   s.resource = undefined;
   for (const [meta, why] of [
-    [{ issuer: "https://elsewhere.test" }, /another issuer/], [{ code_challenge_methods_supported: ["plain"] }, /PKCE/],
+    [{ issuer: "https://elsewhere.test" }, /another issuer/], [{ registration_endpoint: undefined }, /no registration/], [{ token_endpoint: "http://u:p@127.0.0.1/t" }, /must not have/], [{ code_challenge_methods_supported: ["plain"] }, /PKCE/],
     [{ authorization_endpoint: "http://elsewhere.test/a" }, /https/], [{ token_endpoint: "file:///etc/passwd" }, /https/],
-  ] as const) { s.meta = meta; await assert.rejects(oauth().login(meta.authorization_endpoint ? never : browser(s)), why); }
+  ] as const) { s.meta = meta; await assert.rejects(oauth().login(never), why); }
   s.meta = {};
   await assert.rejects(oauth().login(browser(s, (b) => b.searchParams.set("iss", "https://elsewhere.test"))), /another authorization server/);
   await assert.rejects(oauth().login(browser(s, (b) => { b.searchParams.delete("code"); b.searchParams.set("error", "access_denied"); })), /access_denied/);
@@ -136,7 +141,7 @@ test("a callback with the wrong state is ignored, and waiting ends", async (t) =
 test("several askers cause one refresh, because a refresh token works once", async (t) => {
   const s = await authServer(t); const dir = tempDir(t); const url = `${s.origin}/mcp`;
   await new OAuth("s", url, dir).login(browser(s));
-  await edit(dir, { expiresAt: Date.now() + 1000 });
+  await edit(dir, { refreshAt: 1 });
   const tokens = await Promise.all(Array.from({ length: 5 }, () => new OAuth("s", url, dir).token()));
   assert.deepEqual(new Set(tokens), new Set(["access-2"])); assert.equal(s.refreshes, 1);
 });
@@ -144,18 +149,18 @@ test("several askers cause one refresh, because a refresh token works once", asy
 test("a token the server ended early is replaced once", async (t) => {
   const s = await authServer(t); const dir = tempDir(t); const url = `${s.origin}/mcp`; const oauth = new OAuth("s", url, dir);
   await oauth.login(browser(s));
-  await edit(dir, { accessToken: "ended", expiresAt: undefined });
+  await edit(dir, { accessToken: "ended", refreshAt: undefined });
   const client = new McpClient({ url, token: (rejected) => oauth.token(rejected) });
   assert.deepEqual(await client.listEvents(), []); assert.equal(s.refreshes, 1);
 });
 
 test("an ended sign-in asks for a new one; a passing failure does not", async (t) => {
   const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
-  await oauth.login(browser(s)); await edit(dir, { expiresAt: 1 });
+  await oauth.login(browser(s)); await edit(dir, { refreshAt: 1 });
   s.tokenStatus = 503;
   await assert.rejects(oauth.token(), (e: any) => /could not refresh.*temporarily_unavailable/.test(e.message) && !e.unauthorized);
   s.tokenStatus = 0; assert.equal(await oauth.token(), "access-2");
-  await edit(dir, { expiresAt: 1, refreshToken: "gone" });
+  await edit(dir, { refreshAt: 1, refreshToken: "gone" });
   await assert.rejects(oauth.token(), (e: any) => /has ended; run "mcp-event-proxy login s"/.test(e.message) && e.unauthorized);
   await oauth.login(browser(s)); assert.equal(s.clients.size, 1); assert.equal(await oauth.token(), "access-3");
 });
@@ -178,4 +183,63 @@ test("a server uses one way to get its token", () => {
   const config = (server: object) => parseConfig({ servers: { s: { url: "https://x.test/mcp", ...server } }, targets: { c: { type: "command", command: ["true"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
   assert.equal(config({ auth: "oauth" }).servers.s!.auth, "oauth");
   assert.throws(() => config({ auth: "oauth", tokenEnv: "X" }), /one of auth/); assert.throws(() => config({ auth: "basic" }), /must be "oauth"/);
+});
+
+test("signing out while the browser is open wins", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); const approve = browser(s);
+  await assert.rejects(oauth.login((url) => { void oauth.logout().then(() => approve(url)); }), /nothing was saved/);
+  assert.equal(existsSync(file(dir)), false); assert.deepEqual(s.revoked, ["refresh-1", "refresh-2"]);
+});
+
+test("a remote server cannot send us to this computer", async (t) => {
+  const s = await authServer(t); const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; }); const asked: string[] = [];
+  globalThis.fetch = async (input) => {
+    asked.push(String(input));
+    if (String(input) === "https://far.test/mcp") return new Response("{}", { status: 401 });
+    return Response.json({ resource: "https://far.test/mcp", authorization_servers: [s.origin] });
+  };
+  await assert.rejects(new OAuth("s", "https://far.test/mcp", tempDir(t)).login(() => assert.fail("no browser")), /must use https/);
+  assert.ok(asked.every((u) => u.startsWith("https://far.test/")));
+});
+
+test("a sign-in file that others could read or replace is refused", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s));
+  chmodSync(file(dir), 0o644); await assert.rejects(oauth.token(), /yours alone/); chmodSync(file(dir), 0o600);
+  renameSync(file(dir), join(dir, "real")); symlinkSync(join(dir, "real"), file(dir)); await assert.rejects(oauth.token(), /ELOOP/);
+  rmSync(file(dir)); chmodSync(join(dir, "auth"), 0o755); await assert.rejects(oauth.login(browser(s)), /yours alone/);
+});
+
+test("short tokens are not refreshed for every request", async (t) => {
+  const s = await authServer(t); s.ttl = 120; const oauth = new OAuth("s", `${s.origin}/mcp`, tempDir(t));
+  await oauth.login(browser(s)); for (let i = 0; i < 4; i++) await oauth.token();
+  assert.equal(s.refreshes, 0);
+});
+
+test("odd callbacks do not end the wait or the program", async (t) => {
+  const s = await authServer(t); const oauth = new OAuth("s", `${s.origin}/mcp`, tempDir(t)); const statuses: number[] = [];
+  await oauth.login((href) => {
+    const q = new URL(href).searchParams; const { port } = new URL(q.get("redirect_uri")!); const state = q.get("state")!;
+    const ask = (path: string, headers = {}) => new Promise<void>((done) => {
+      request({ host: "127.0.0.1", port, path, headers }, (res) => { statuses.push(res.statusCode!); res.resume(); res.on("end", done); }).end();
+    });
+    void (async () => {
+      await ask("http://["); await ask(`/callback?code=a&code=b&state=${state}`); await ask(`/callback?code=a&state=${state}`, { host: "evil.test" });
+      browser(s)(href);
+    })();
+  });
+  assert.deepEqual(statuses, [400, 400, 400]); assert.equal(await oauth.token(), "access-1");
+});
+
+test("events, cursor and conversation do not carry over to another sign-in", async (t) => {
+  const dir = tempDir(t); let polls = 0; let id = "one";
+  const server = await fakeServer(t, () => { polls++; if (polls === 2) id = "two"; return { result: { events: [{ eventId: `e${polls}`, name: "n" }], cursor: "c", nextPollMs: 1 } }; });
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url, auth: "oauth" } }, targets: { c: { type: "claude", prompt: "p", cwd: dir, batchSeconds: 3600 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const state = new State(join(dir, "state.json")); const at = (v: string) => routes(config, () => v).get("a")!;
+  const start = () => new Proxy({ config, state, signIn: () => id, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => ({}) }), log() {}, minPollMs: 1 });
+  await assert.rejects(start().run(new AbortController().signal), SignInChangedError);
+  assert.deepEqual(state.snapshot().queue.map((e) => e.event.eventId), ["e1"], "the other account's answer is not kept");
+  assert.notEqual(at("one").source, at("two").source); assert.notEqual(at("one").destination, at("two").destination);
+  assert.equal(state.reconcile(routes(config, () => id)), 1); assert.equal(state.subscription("a", at("two").source).cursor, null);
 });

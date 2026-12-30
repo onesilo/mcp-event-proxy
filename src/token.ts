@@ -5,6 +5,11 @@ import { OAuth } from "./oauth.ts";
 
 const run = promisify(execFile);
 
+/** Which OAuth sign-in a server has now. It changes when the person signs out and in again. */
+export function signInOf(name: string, server: ServerConfig, stateDir: string): string | undefined {
+  return server.auth === "oauth" ? new OAuth(name, server.url, stateDir).signIn() : undefined;
+}
+
 /**
  * Tokens come from a sign-in, the environment or a program, never from the
  * config file. `rejected` is a token the server just refused.

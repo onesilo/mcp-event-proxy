@@ -8,7 +8,7 @@ import { Proxy } from "./proxy.ts";
 import { OAuth, openBrowser } from "./oauth.ts";
 import { State } from "./state.ts";
 import { createTarget } from "./targets/index.ts";
-import { readToken } from "./token.ts";
+import { readToken, signInOf } from "./token.ts";
 
 const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 
@@ -34,6 +34,7 @@ async function main(): Promise<void> {
   const config = loadConfig(values.config ?? defaultConfigPath());
   const stateFile = join(config.stateDir, "state.json");
 
+  const signIn = (name: string) => signInOf(name, config.servers[name]!, config.stateDir);
   const server = (): string => {
     if (!argument || !Object.hasOwn(config.servers, argument)) throw new Error(`name a server: ${Object.keys(config.servers).join(", ")}`);
     return argument;
@@ -52,7 +53,7 @@ async function main(): Promise<void> {
       try {
         log("info", `watching ${config.subscriptions.length} subscription(s)`);
         await new Proxy({
-          config, state: new State(stateFile), log,
+          config, state: new State(stateFile), log, signIn,
           client: (name) => client(config, name),
           target: (_name, target) => createTarget(target),
         }).run(stop.signal);
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
         console.log(`Opening your browser to sign in. If it does not open, go to:\n\n${url}\n`);
         openBrowser(url);
       });
-      console.log("Signed in.");
+      console.log(`Signed in. To use another account later, run "logout ${argument}" first.`);
       return;
     }
     case "logout": {
@@ -100,7 +101,7 @@ async function main(): Promise<void> {
     case "retry": {
       const release = acquireLock(config.stateDir);
       try {
-        const { queued, kept } = new State(stateFile).retryDead(routes(config), values.adopt);
+        const { queued, kept } = new State(stateFile).retryDead(routes(config, signIn), values.adopt);
         console.log(`queued again: ${queued}${kept ? `, kept aside because the settings changed: ${kept}` : ""}`);
       } finally { release(); }
       return;

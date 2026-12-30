@@ -11,11 +11,16 @@ export interface ProxyOptions {
   client(server: string): McpClient;
   target(name: string, config: TargetConfig): Target;
   log(level: "info" | "warn" | "error", message: string): void;
+  /** The OAuth sign-in a server has now, if it uses one. */
+  signIn?(server: string): string | undefined;
   /** Tests shorten the waits. */
   minPollMs?: number;
   retryBaseMs?: number;
   now?(): number;
 }
+
+/** Cursors, events and the conversation belong to the old account. A new start sorts that out. */
+export class SignInChangedError extends Error {}
 
 const MAX_RETRY_MS = 30 * 60_000;
 
@@ -24,7 +29,18 @@ export class Proxy {
   private readonly o: ProxyOptions;
   private readonly wakes = new Map<string, () => void>();
   private readonly routes: Map<string, Route>;
-  constructor(options: ProxyOptions) { this.o = options; this.routes = routes(options.config); }
+  private readonly signIns = new Map<string, string | undefined>();
+  constructor(options: ProxyOptions) {
+    this.o = options;
+    for (const name of Object.keys(options.config.servers)) this.signIns.set(name, options.signIn?.(name));
+    this.routes = routes(options.config, (name) => this.signIns.get(name));
+  }
+
+  private checkSignIn(server: string): void {
+    if (this.o.signIn && this.o.signIn(server) !== this.signIns.get(server)) {
+      throw new SignInChangedError(`the sign-in for ${server} changed; start again to use it`);
+    }
+  }
 
   /**
    * Runs until `signal` aborts. Events in progress then stay queued. If one
@@ -61,6 +77,7 @@ export class Proxy {
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
         }, signal);
+        this.checkSignIn(sub.server);
         const added = state.recordPoll(sub.id, route, poll);
         if (failures) log("info", `${sub.id}: connected again`);
         failures = 0;
@@ -68,7 +85,8 @@ export class Proxy {
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
-        if (err instanceof StorageError) throw err;
+        if (err instanceof StorageError || err instanceof SignInChangedError) throw err;
+        this.checkSignIn(sub.server);
         if (signal.aborted) return;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
@@ -109,6 +127,7 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
+      for (const s of this.o.config.subscriptions) if (s.target === name) this.checkSignIn(s.server);
       state.startRun(name, keys, this.now());
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
       const timeout = AbortSignal.timeout(Math.ceil(config.timeoutMinutes * 60_000));

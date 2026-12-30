@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { saveJson } from "./files.ts";
+import { privateDir, readPrivate, saveJson } from "./files.ts";
 import { tryLock } from "./lock.ts";
 import { McpError } from "./mcp.ts";
 
@@ -15,7 +15,7 @@ import { McpError } from "./mcp.ts";
  */
 
 const REQUEST_TIMEOUT_MS = 30_000;
-/** Refresh this long before the token ends, so a run that starts now can use it. */
+/** Refresh this long before the token ends, so a run that starts now can use it; for short tokens, half way. */
 const REFRESH_AHEAD_MS = 5 * 60_000;
 export const limits = { loginMs: 5 * 60_000, lockMs: 60_000 };
 
@@ -23,6 +23,8 @@ interface Client { id: string; secret?: string; redirectUri: string }
 
 interface Credentials {
   version: 1;
+  /** Names this sign-in. It lasts until the person signs out. */
+  signIn: string;
   /** The server these are for. They are never sent anywhere else. */
   serverUrl: string;
   resource: string;
@@ -32,8 +34,8 @@ interface Credentials {
   client: Client;
   accessToken: string;
   refreshToken?: string;
-  /** Epoch ms. Missing when the server did not say. */
-  expiresAt?: number;
+  /** Epoch ms after which to get a new token. Missing when the server did not say. */
+  refreshAt?: number;
 }
 
 export class SignInError extends Error {}
@@ -51,10 +53,12 @@ export class OAuth {
     this.file = join(this.dir, `${encodeURIComponent(name)}.json`);
   }
 
+  signIn(): string | undefined { return this.load()?.signIn; }
+
   /** A token that works now. `rejected` is one the server just refused. */
   async token(rejected?: string): Promise<string> {
     const usable = (c: Credentials) => c.accessToken !== rejected
-      && (c.expiresAt === undefined || c.expiresAt - REFRESH_AHEAD_MS > Date.now());
+      && (c.refreshAt === undefined || c.refreshAt > Date.now());
     const saved = this.load();
     if (saved && usable(saved)) return saved.accessToken;
     // A refresh token works once, and the agent we start asks for tokens too:
@@ -64,7 +68,7 @@ export class OAuth {
       if (!now) throw this.needsLogin("not signed in");
       if (usable(now)) return now.accessToken;
       if (!now.refreshToken) throw this.needsLogin("the sign-in has ended");
-      const answer = await tokenRequest(now.tokenEndpoint, now.client, {
+      const answer = await tokenRequest(secure(now.tokenEndpoint, "token endpoint", isLocal(this.url)), now.client, {
         grant_type: "refresh_token", refresh_token: now.refreshToken, resource: now.resource,
       });
       if ("error" in answer) {
@@ -79,8 +83,8 @@ export class OAuth {
   }
 
   async login(show: (url: string) => void): Promise<void> {
-    const { resource, issuer, meta, scope } = await discover(this.url);
     const saved = this.load();
+    const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url);
     const known = saved?.issuer === issuer ? saved.client : undefined;
 
     // The same client on the same port keeps this sign-in the same connection
@@ -91,30 +95,39 @@ export class OAuth {
     const { server, port } = listening;
     try {
       const redirectUri = `http://127.0.0.1:${port}/callback`;
-      client ??= await register(endpoint(meta, "registration_endpoint"), redirectUri, scope);
+      client ??= await register(endpoints.registration, redirectUri, scope);
       const verifier = randomBytes(32).toString("base64url");
       const state = randomBytes(32).toString("base64url");
-      const authorize = new URL(endpoint(meta, "authorization_endpoint"));
+      const authorize = new URL(endpoints.authorization);
       for (const [key, value] of Object.entries({
         response_type: "code", client_id: client.id, redirect_uri: redirectUri, state, resource,
         code_challenge: createHash("sha256").update(verifier).digest("base64url"),
         code_challenge_method: "S256", ...(scope ? { scope } : {}),
       })) authorize.searchParams.set(key, value);
 
-      const waiting = callback(server, state, issuer, meta.authorization_response_iss_parameter_supported === true);
+      const waiting = callback(server, state, issuer, sendsIssuer);
+      waiting.catch(() => { /* awaited below */ });
       show(authorize.href);
       const code = await waiting;
-      const answer = await tokenRequest(endpoint(meta, "token_endpoint"), client, {
+      const answer = await tokenRequest(endpoints.token, client, {
         grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: verifier, resource,
       });
       if ("error" in answer) throw new SignInError(`the server refused the sign-in (${answer.error})`);
       const signedIn: Credentials = {
-        version: 1, serverUrl: this.url, resource, issuer, client,
-        tokenEndpoint: endpoint(meta, "token_endpoint"),
-        revocationEndpoint: meta.revocation_endpoint === undefined ? undefined : endpoint(meta, "revocation_endpoint"),
+        version: 1, signIn: saved?.issuer === issuer ? saved.signIn : randomUUID(), serverUrl: this.url, resource, issuer, client,
+        tokenEndpoint: endpoints.token, revocationEndpoint: endpoints.revocation,
         ...answer,
       };
-      await this.locked(async () => this.save(signedIn));
+      const kept = await this.locked(async () => {
+        // Somebody signed out, or signed in elsewhere, while the browser was open.
+        if (this.load()?.signIn !== saved?.signIn) return false;
+        this.save(signedIn);
+        return true;
+      });
+      if (!kept) {
+        await this.revoke(signedIn);
+        throw new SignInError("the sign-in was changed by another command meanwhile; nothing was saved");
+      }
     } finally {
       server.closeAllConnections();
       server.close();
@@ -126,15 +139,19 @@ export class OAuth {
     return this.locked(async () => {
       const saved = this.load(false);
       rmSync(this.file, { force: true });
-      if (!saved) return true;
-      if (!saved.refreshToken || !saved.revocationEndpoint) return false;
-      try {
-        const { ok } = await post(saved.revocationEndpoint, {
-          token: saved.refreshToken, token_type_hint: "refresh_token", ...clientParams(saved.client),
-        });
-        return ok;
-      } catch { return false; }
+      return !saved || this.revoke(saved);
     });
+  }
+
+  private async revoke(c: Credentials): Promise<boolean> {
+    if (!c.revocationEndpoint) return false;
+    try {
+      const { ok } = await post(secure(c.revocationEndpoint, "revocation endpoint", isLocal(c.serverUrl)), {
+        ...(c.refreshToken ? { token: c.refreshToken, token_type_hint: "refresh_token" } : { token: c.accessToken, token_type_hint: "access_token" }),
+        ...clientParams(c.client),
+      });
+      return ok;
+    } catch { return false; }
   }
 
   private needsLogin(why: string): McpError {
@@ -142,8 +159,9 @@ export class OAuth {
   }
 
   private load(sameServer = true): Credentials | undefined {
-    if (!existsSync(this.file)) return undefined;
-    const saved = JSON.parse(readFileSync(this.file, "utf8")) as Credentials;
+    const text = readPrivate(this.file);
+    if (text === undefined) return undefined;
+    const saved = JSON.parse(text) as Credentials;
     if (saved.version !== 1) throw new Error(`${this.file} was written by another version of mcp-event-proxy; sign out and in again`);
     return sameServer && saved.serverUrl !== this.url ? undefined : saved;
   }
@@ -151,6 +169,7 @@ export class OAuth {
   private save(credentials: Credentials): void { saveJson(this.file, credentials); }
 
   private async locked<T>(work: () => Promise<T>): Promise<T> {
+    privateDir(this.dir);
     const end = Date.now() + limits.lockMs;
     for (;;) {
       const release = tryLock(this.dir, `${encodeURIComponent(this.name)}.lock`);
@@ -163,9 +182,19 @@ export class OAuth {
 
 type Json = Record<string, unknown>;
 
+interface Found {
+  resource: string;
+  issuer: string;
+  endpoints: { authorization: string; token: string; registration: string; revocation?: string };
+  scope?: string;
+  /** The authorization server promises to name itself in its answer. */
+  sendsIssuer: boolean;
+}
+
 /** Which authorization server speaks for this MCP server, and where its endpoints are. */
-async function discover(serverUrl: string): Promise<{ resource: string; issuer: string; meta: Json; scope?: string }> {
+async function discover(serverUrl: string): Promise<Found> {
   const server = new URL(serverUrl);
+  const local = isLocal(serverUrl);
   const probe = await fetch(serverUrl, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -176,7 +205,7 @@ async function discover(serverUrl: string): Promise<{ resource: string; issuer: 
   const param = (name: string) => new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, "i").exec(challenge)?.[1];
   const hinted = param("resource_metadata");
   const path = server.pathname === "/" ? "" : server.pathname;
-  const protectedResource = await firstJson(hinted ? [hinted] : [
+  const protectedResource = await firstJson(local, hinted ? [hinted] : [
     `${server.origin}/.well-known/oauth-protected-resource${path}`,
     `${server.origin}/.well-known/oauth-protected-resource`,
   ]);
@@ -184,23 +213,33 @@ async function discover(serverUrl: string): Promise<{ resource: string; issuer: 
 
   // Metadata for another resource would get us a token meant for someone else.
   const resource = String(protectedResource.resource ?? "");
-  if (!covers(resource, server)) throw new SignInError(`the server's sign-in metadata is for another resource (${resource || "none"})`);
+  if (!covers(resource, server)) throw new SignInError("the server's sign-in metadata is for another resource");
   const issuer = (protectedResource.authorization_servers as unknown[] | undefined)?.[0];
   if (typeof issuer !== "string") throw new SignInError("the server names no authorization server");
-  const at = new URL(secure(issuer, "authorization server"));
+  const at = new URL(secure(issuer, "authorization server", local));
   const under = at.pathname.replace(/\/$/, "");
-  const meta = await firstJson([
+  const meta = await firstJson(local, [
     `${at.origin}/.well-known/oauth-authorization-server${under}`,
     `${at.origin}/.well-known/openid-configuration${under}`,
     ...(under ? [`${at.origin}${under}/.well-known/openid-configuration`] : []),
   ]);
-  if (!meta) throw new SignInError(`${issuer} has no authorization server metadata`);
-  if (meta.issuer !== issuer) throw new SignInError(`${issuer} describes itself as another issuer`);
+  if (!meta) throw new SignInError("the authorization server does not describe itself");
+  if (meta.issuer !== issuer) throw new SignInError("the authorization server describes itself as another issuer");
   if (!(meta.code_challenge_methods_supported as unknown[] | undefined)?.includes("S256")) {
-    throw new SignInError(`${issuer} does not support PKCE with S256`);
+    throw new SignInError("the authorization server does not support PKCE with S256");
   }
   const offered = protectedResource.scopes_supported;
-  return { resource, issuer, meta, scope: param("scope") ?? (Array.isArray(offered) && offered.length ? offered.join(" ") : undefined) };
+  // All of them are checked before the first one is used.
+  const endpoint = (kind: string): string => {
+    const value = meta[`${kind}_endpoint`];
+    if (typeof value !== "string") throw new SignInError(`the authorization server has no ${kind} endpoint`);
+    return secure(value, `${kind} endpoint`, local);
+  };
+  const endpoints = {
+    authorization: endpoint("authorization"), token: endpoint("token"), registration: endpoint("registration"),
+    revocation: meta.revocation_endpoint === undefined ? undefined : endpoint("revocation"),
+  };
+  return { resource, issuer, endpoints, sendsIssuer: meta.authorization_response_iss_parameter_supported === true, scope: param("scope") ?? (Array.isArray(offered) && offered.length ? offered.join(" ") : undefined) };
 }
 
 function covers(resource: string, server: URL): boolean {
@@ -210,24 +249,23 @@ function covers(resource: string, server: URL): boolean {
   return r.origin === server.origin && (server.pathname === base || server.pathname.startsWith(`${base}/`));
 }
 
-/** HTTPS, or plain HTTP to this computer only. */
-function secure(url: string, what: string): string {
+const isLocal = (url: string) => ["127.0.0.1", "[::1]", "localhost"].includes(new URL(url).hostname);
+
+/**
+ * HTTPS only. Plain HTTP is for a server on this computer that the person
+ * configured, so a remote server cannot send us to a local program.
+ */
+function secure(url: string, what: string, local: boolean): string {
   let u: URL;
   try { u = new URL(url); } catch { throw new SignInError(`the ${what} address is not a URL`); }
-  const local = ["127.0.0.1", "[::1]", "localhost"].includes(u.hostname);
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && local)) throw new SignInError(`the ${what} address must use https`);
+  if (u.protocol !== "https:" && !(u.protocol === "http:" && local && isLocal(url))) throw new SignInError(`the ${what} address must use https`);
+  if (u.username || u.password || u.hash) throw new SignInError(`the ${what} address has parts it must not have`);
   return url;
 }
 
-function endpoint(meta: Json, key: string): string {
-  const what = key.replaceAll("_", " ");
-  if (typeof meta[key] !== "string") throw new SignInError(`the authorization server has no ${what}`);
-  return secure(meta[key], what);
-}
-
-async function firstJson(urls: string[]): Promise<Json | undefined> {
+async function firstJson(local: boolean, urls: string[]): Promise<Json | undefined> {
   for (const url of urls) {
-    const response = await fetch(secure(url, "metadata"), {
+    const response = await fetch(secure(url, "metadata", local), {
       redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     const body = await response.json().catch(() => undefined) as unknown;
@@ -262,20 +300,26 @@ async function post(url: string, form: Record<string, string>): Promise<{ ok: bo
   return { ok: response.ok, status: response.status, body: typeof body === "object" && body !== null ? body as Json : {} };
 }
 
-type Tokens = Pick<Credentials, "accessToken" | "refreshToken" | "expiresAt">;
+type Tokens = Pick<Credentials, "accessToken" | "refreshToken" | "refreshAt">;
+
+/** Codes from the OAuth specifications. Anything else from the server stays out of our messages. */
+const ERROR_CODES = new Set([
+  "access_denied", "invalid_client", "invalid_grant", "invalid_request", "invalid_scope", "invalid_target", "server_error",
+  "temporarily_unavailable", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type",
+]);
+const errorCode = (value: unknown): string | undefined => typeof value === "string" && ERROR_CODES.has(value) ? value : undefined;
 
 async function tokenRequest(url: string, client: Client, form: Record<string, string>): Promise<Tokens | { error: string }> {
   const { ok, status, body } = await post(url, { ...form, ...clientParams(client) });
-  // Only the error code, and only if it looks like one: it goes to the log.
-  if (!ok) return { error: typeof body.error === "string" && /^[a-z_]{1,40}$/.test(body.error) ? body.error : `HTTP ${status}` };
+  if (!ok) return { error: errorCode(body.error) ?? `HTTP ${status}` };
   if (typeof body.access_token !== "string" || !body.access_token || String(body.token_type).toLowerCase() !== "bearer") {
     return { error: "no bearer token in the answer" };
   }
-  const seconds = Number(body.expires_in);
+  const life = Number(body.expires_in) * 1000;
   return {
     accessToken: body.access_token,
     refreshToken: typeof body.refresh_token === "string" ? body.refresh_token : undefined,
-    expiresAt: body.expires_in !== undefined && Number.isFinite(seconds) ? Date.now() + seconds * 1000 : undefined,
+    refreshAt: body.expires_in !== undefined && Number.isFinite(life) ? Date.now() + Math.max(life - REFRESH_AHEAD_MS, life / 2) : undefined,
   };
 }
 
@@ -293,18 +337,19 @@ function callback(server: Server, state: string, issuer: string, needsIssuer: bo
     const timer = setTimeout(() => reject(new SignInError(
       "nobody finished signing in. If the browser showed an error, sign out and try again")), limits.loginMs);
     server.on("request", (req, res) => {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const query = url.searchParams;
+      const [path, search = ""] = (req.url ?? "").split("?", 2);
+      const query = new URLSearchParams(search);
+      const once = ["code", "state", "iss", "error"].every((key) => query.getAll(key).length <= 1);
       const answer = (status: number, text: string) => {
         res.writeHead(status, { "content-type": "text/plain; charset=utf-8", connection: "close" }).end(text);
       };
-      if (req.method !== "GET" || url.pathname !== "/callback" || query.get("state") !== state) { answer(400, "This is not the expected sign-in."); return; }
+      if (req.method !== "GET" || req.headers.host !== `127.0.0.1:${(server.address() as AddressInfo).port}` || path !== "/callback" || !once || query.get("state") !== state) { answer(400, "This is not the expected sign-in."); return; }
       const iss = query.get("iss");
       const code = query.get("code");
       const problem = (iss === null ? needsIssuer : iss !== issuer) ? "the answer came from another authorization server"
-        : query.has("error") ? `the sign-in was refused (${query.get("error")!.replace(/[^a-z_]/g, "").slice(0, 40)})`
+        : query.has("error") ? `the sign-in was refused (${errorCode(query.get("error")) ?? "unknown reason"})`
         : !code ? "the answer had no code" : undefined;
-      answer(problem ? 400 : 200, problem ? `Not signed in: ${problem}.` : "Signed in. You can close this window.");
+      answer(problem ? 400 : 200, problem ? `Not signed in: ${problem}.` : "Received. The terminal says whether the sign-in worked. You can close this window.");
       clearTimeout(timer);
       // Let the page reach the browser before the server closes.
       res.once("close", () => problem ? reject(new SignInError(problem)) : resolve(code!));

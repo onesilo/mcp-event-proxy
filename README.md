@@ -60,9 +60,11 @@ node dist/cli.js run --config config.json
 
 ## Signing in
 
-With `"auth": "oauth"`, run `login` once per server. The proxy finds the server's sign-in page, opens it, and from then on renews the sign-in itself. Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead.
+With `"auth": "oauth"`, run `login` once per server. The proxy finds the server's sign-in page, opens it, and from then on renews the sign-in itself. To change to another account, run `logout` first: events of the old account are then set aside, and its conversation is not continued. A running proxy stops when that happens and needs a new start.
 
-Your agent often needs the same server, for example to read the message an event is about. If the server tells its apps apart, give the agent the proxy's sign-in: then a mention of that app wakes it, and what it writes itself does not. For Claude Code, set the target's `mcpConfig` to a file like this:
+Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead.
+
+Your agent often needs the same server, for example to read the message an event is about. If the server tells its apps apart, give the agent the proxy's sign-in (`headers` prints the token itself, so do not log it): then a mention of that app wakes it, and what it writes itself does not. For Claude Code, set the target's `mcpConfig` to a file like this:
 
 ```json
 {
