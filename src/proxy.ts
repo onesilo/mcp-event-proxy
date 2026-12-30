@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
@@ -34,6 +35,11 @@ export class Proxy {
   async run(outer: AbortSignal): Promise<void> {
     const failed = new AbortController();
     const signal = AbortSignal.any([outer, failed.signal]);
+    // Also for targets that are no longer used: their events may be queued for another one.
+    for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
+      if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
+    }
+    if (signal.aborted) return;
     const lost = this.o.state.reconcile(this.routes);
     if (lost) this.o.log("warn", `set aside ${lost} event(s) whose subscription or target was changed or removed`);
     let first: unknown;
@@ -91,7 +97,6 @@ export class Proxy {
     const env = targetEnv(this.o.config);
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
-    if (await stopLeftover(pidFile)) log("warn", `${name}: stopped a run left over from before a crash`);
     while (!signal.aborted) {
       const at = state.nextAt(name);
       if (at === undefined || at > this.now()) {

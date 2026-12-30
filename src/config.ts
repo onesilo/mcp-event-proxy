@@ -185,7 +185,7 @@ function target(value: unknown, at: string): TargetConfig {
         "model", "mcpConfig", "maxBudgetUsd", "inheritSettings", "keepSession"], at);
       return {
         ...common, type: "claude",
-        prompt: str(t.prompt, `${at}.prompt`),
+        prompt: instructions(t.prompt, `${at}.prompt`),
         cwd: path(t.cwd, `${at}.cwd`),
         command: t.command === undefined ? "claude" : program(t.command, `${at}.command`),
         permissionMode: permissionMode(t.permissionMode ?? "dontAsk", `${at}.permissionMode`),
@@ -209,6 +209,13 @@ function target(value: unknown, at: string): TargetConfig {
     default:
       return fail(`${at}.type must be "claude", "command" or "webhook"`);
   }
+}
+
+/** They are one argument of a command, and Linux allows 128 KiB for one. */
+function instructions(v: unknown, at: string): string {
+  const s = str(v, at);
+  if (Buffer.byteLength(s) > 100_000) fail(`${at} is longer than 100 kB; put the details in a file in the target's folder and tell the agent to read it`);
+  return s;
 }
 
 function fail(message: string): never { throw new ConfigError(message); }
