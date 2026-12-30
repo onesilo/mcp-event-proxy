@@ -131,6 +131,20 @@ async function gone(pid: number, ms: number): Promise<boolean> {
   }
 }
 
+/**
+ * Whether only ended processes are left in a group that we may not signal. One
+ * list can miss a process that was started while the list was read, so ask for
+ * several in a row.
+ */
+async function staysEnded(pid: number): Promise<boolean> {
+  for (let i = 0; i < 5; i++) {
+    if (!groupAlive(pid)) return true;
+    if (!onlyEnded(pid)) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
 /** Signal the group. "failed" when it cannot be known that every member of it got the signal. */
 function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): "sent" | "gone" | "failed" {
   try { process.kill(-pid, name); return "sent"; }
@@ -215,7 +229,7 @@ export async function stopLeftover(file: string): Promise<boolean> {
     // run, or a later group that was given the same number. Wait for it to end,
     // but never stop something we cannot identify.
     if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
-    else if ((now === "" || !saved.startedAt) && !(await gone(pid, limits.termMs))) {
+    else if ((now === "" || !saved.startedAt) && !(await gone(pid, limits.termMs)) && !(await staysEnded(pid))) {
       throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
     }
   }

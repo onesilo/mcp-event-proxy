@@ -166,6 +166,18 @@ test("a group of which only uncollected processes are left has ended", async (t)
   const pid = Number(await new Promise((r) => parent.stdout.once("data", (d) => r(String(d)))));
   assert.match(execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }), /^Z/);
   await stopGroup(pid);
+  // The same when the first process is gone and the group is left from before a crash.
+  const read = processTable.read; const kill = process.kill; const file = join(tempDir(t), "c.pid");
+  t.after(() => { processTable.read = read; process.kill = kill; });
+  const sent: unknown[] = [];
+  process.kill = ((_: number, s?: string | number) => { if (s !== 0) sent.push(s); return true; }) as typeof process.kill;
+  const note = () => writeFileSync(file, JSON.stringify({ pid: 999_999, startedAt: "x" }));
+  processTable.read = () => [[999_999, "Z"]]; note();
+  assert.equal(await stopLeftover(file), false); assert.equal(existsSync(file), false);
+  // One list without the running process is not enough.
+  let lists = 0; processTable.read = () => (++lists < 3 ? [[999_999, "Z"]] : [[999_999, "Z"], [999_999, "S"]]); note();
+  await assert.rejects(stopLeftover(file), StillRunningError); assert.equal(existsSync(file), true);
+  assert.deepEqual(sent, []);
 });
 
 test("a process list that is refused or incomplete never counts as proof that a run ended", async (t) => {
@@ -346,6 +358,7 @@ test("a very long backlog can be set aside and queued again", (t) => {
   writeFileSync(file, JSON.stringify({ version: 2, subscriptions: {}, queue: Array.from({ length: 200_000 }, (_, i) => ({ ...e, key: String(i) })), dead: [], sessions: {}, runs: {} }));
   const state = new State(file); assert.equal(state.reconcile(new Map()), 200_000);
   assert.equal(state.retryDead(new Map([["s", to()]])).queued, 200_000);
+  assert.equal(state.nextAt("t"), 0); assert.equal(state.nextAt("other"), undefined);
   assert.equal(state.fail(state.snapshot().queue.map((q) => q.key), "x", () => null).length, 200_000);
 });
 
