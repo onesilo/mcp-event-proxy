@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   accessSync, closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync,
@@ -7,7 +7,8 @@ import {
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
-import { parseConfig } from "./config.ts";
+import { parseConfig, routes } from "./config.ts";
+import type { Route } from "./types.ts";
 
 export const SERVICE_LABEL = "com.onesilo.mcp-event-proxy";
 const LAUNCHCTL = "/bin/launchctl";
@@ -39,12 +40,26 @@ export interface ServiceEnvironment {
   path: string;
   cwd: string;
   launchctl(args: string[]): { ok: boolean; stdout: string };
+  localDirectory(dir: string): boolean;
 }
 
 export function serviceEnvironment(): ServiceEnvironment {
   return {
     home: homedir(), uid: process.getuid?.() ?? -1, platform: process.platform,
     node: process.execPath, cli: process.argv[1] ?? "", path: process.env.PATH ?? "", cwd: process.cwd(),
+    localDirectory(dir) {
+      // df -l reports only local mounts. A header without a filesystem row,
+      // an error, or uncertainty all refuse the SQLite state lock.
+      try {
+        const checked = spawnSync("/bin/df", ["-l", "-P", dir], {
+          encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000,
+        });
+        // Apple's df can emit a sysctl warning and continue without a VFS
+        // filter, so a successful exit alone is not a locality proof.
+        return checked.status === 0 && !checked.stderr?.trim()
+          && (checked.stdout?.trim().split(/\r?\n/).length ?? 0) >= 2;
+      } catch { return false; }
+    },
     launchctl(args) {
       try {
         // Domain existence does not need its (potentially large) job inventory.
@@ -98,6 +113,13 @@ export function ensureDirectory(dir: string, uid: number, privateDir = true): vo
   const st = lstatSync(dir);
   if (!st.isDirectory() || st.uid !== uid || (st.mode & (privateDir ? 0o077 : 0o022)) !== 0) {
     throw new Error("Service directories must be owned by you and not writable by other users.");
+  }
+}
+
+function ensureLocalState(dir: string, e: ServiceEnvironment): void {
+  ensureDirectory(dir, e.uid);
+  if (!e.localDirectory(dir)) {
+    throw new Error("The background service requires a private state directory on a local filesystem.");
   }
 }
 
@@ -175,7 +197,7 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
   const st = ownedFile(configPath, e.uid);
   const cli = realpathSync(e.cli);
   if (!statSync(cli).isFile()) throw new Error("Install the built CLI before installing the service.");
-  ensureDirectory(config.stateDir, e.uid);
+  ensureLocalState(config.stateDir, e);
   return {
     version: 1, configPath, configStamp: `${st.ino}:${st.size}:${st.mtimeMs}`, stateDir: config.stateDir,
     node: executable(e.node), cli, pins: pinCommands(config, e),
@@ -183,16 +205,21 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
 }
 
 /** A modified executable requires another explicit install; no PATH fallback in the daemon. */
-export function configuredService(manifest: Manifest, e: ServiceEnvironment): Config {
+export function configuredService(manifest: Manifest, e: ServiceEnvironment): { config: Config; routeMap: Map<string, Route> } {
   checkPlatform(e);
   if (manifest.version !== 1 || !isAbsolute(manifest.configPath) || !Array.isArray(manifest.pins)) {
     throw new Error("Invalid service manifest. Reinstall the service.");
   }
   const config = loadPrivateConfig(manifest.configPath, e);
+  // Route identity must be identical to a foreground run of the same written
+  // config. Resolving PATH is an execution detail, not a change of destination.
+  const routeMap = routes(config);
   if (config.stateDir !== manifest.stateDir) throw new Error("State directory changed. Reinstall the service.");
-  ensureDirectory(config.stateDir, e.uid);
-  const stateFile = join(config.stateDir, "state.json");
-  if (optionalStat(stateFile)) ownedFile(stateFile, e.uid);
+  ensureLocalState(config.stateDir, e);
+  for (const name of ["state.json", "lock.db"]) {
+    const stateFile = join(config.stateDir, name);
+    if (optionalStat(stateFile)) ownedFile(stateFile, e.uid);
+  }
   const expected = new Map<string, Pin>();
   for (const pin of manifest.pins) expected.set(JSON.stringify([pin.kind, pin.name]), pin);
   function use(kind: Pin["kind"], name: string, configured: string, cwd?: string): string {
@@ -212,7 +239,7 @@ export function configuredService(manifest: Manifest, e: ServiceEnvironment): Co
     if (server.tokenCommand) server.tokenCommand[0] = use("token", name, server.tokenCommand[0]!);
   }
   if (expected.size) throw new Error("Configured programs changed. Reinstall the service.");
-  return config;
+  return { config, routeMap };
 }
 
 function xml(text: string): string {
@@ -264,7 +291,7 @@ function bootout(e: ServiceEnvironment): void {
 export function installService(configFile: string, e = serviceEnvironment()): { changed: boolean; environmentWarning: boolean } {
   checkGui(e);
   const manifest = createManifest(configFile, e);
-  const config = configuredService(manifest, e);
+  const { config } = configuredService(manifest, e);
   const environmentWarning = Object.values(config.servers).some((s) => !!s.tokenEnv)
     || Object.values(config.targets).some((t) => t.type === "webhook" && !!t.secretEnv);
   const p = paths(e.home);
@@ -323,15 +350,19 @@ export function serviceStatus(e = serviceEnvironment()): { installed: boolean; l
   return { installed, loaded: loaded.ok, running: loaded.ok && /^\s*state = running\s*$/m.test(loaded.stdout) };
 }
 
+export type NotificationKind = "dead-events" | "subscription-stopped" | "service-blocked";
+
 /** Only fixed metadata reaches AppleScript: never a server, event or child error. */
-export function notificationArguments(kind: "dead-events" | "subscription-stopped"): string[] {
+export function notificationArguments(kind: NotificationKind): string[] {
   const message = kind === "dead-events"
     ? "Some events need attention. Run mcp-event-proxy status."
-    : "A subscription stopped. Run mcp-event-proxy status.";
+    : kind === "service-blocked"
+      ? "The service stopped to protect pending events. Check mcp-event-proxy service status and its log."
+      : "A subscription stopped. Run mcp-event-proxy status.";
   return ["-e", `display notification "${message}" with title "MCP Event Proxy"`];
 }
 
-export function notifyDesktop(kind: "dead-events" | "subscription-stopped"): void {
+export function notifyDesktop(kind: NotificationKind): void {
   try {
     const child = spawn("/usr/bin/osascript", notificationArguments(kind), { stdio: "ignore", shell: false });
     child.on("error", () => { /* Notification Center is best-effort. */ });

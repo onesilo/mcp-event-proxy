@@ -12,10 +12,10 @@ An agent that only sees events while its window is open misses the rest. This pr
 
 - **Nothing is dropped quietly.** The position in the event stream and the events themselves are saved in one atomic write. After a crash or a restart it goes on from there. If the server says it skipped some, your agent is told to catch up.
 - **An event is done when the agent's run finishes**, not when it was handed over. A failed run is tried again with growing waits, then set aside where `status` shows it.
-- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open.
+- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open. A run is over when every program it started has ended; anything left is stopped.
 - **An hourly limit** stops two agents from waking each other forever.
 
-An event can be handled twice, for example if the computer stops in the middle of a run. The agent is told when an event is a retry.
+An event can be handled twice, for example if the computer stops in the middle of a run. The agent is told when an earlier run already began on it.
 
 ## Set up
 
@@ -38,7 +38,6 @@ node dist/cli.js run --config config.json
       "type": "claude",
       "cwd": "~/projects/my-project",
       "prompt": "Read the new messages and reply if someone asked you something.",
-      "permissionMode": "default",
       "allowedTools": ["Read", "mcp__example__*"],
       "maxRunsPerHour": 20
     }
@@ -54,7 +53,7 @@ node dist/cli.js run --config config.json
 | `run` | Polls the servers and runs the targets |
 | `events <server>` | Lists the events a server offers |
 | `status` | Shows subscriptions, waiting events and failed ones |
-| `retry` | Queues the failed events again |
+| `retry` | Queues the failed events again. Events from before a change of server, sign-in, event or target stay aside unless you add `--adopt` |
 | `service install` | Installs and loads a macOS per-user login service |
 | `service status` | Shows whether that service is installed and loaded |
 | `service uninstall` | Stops and removes the service; keeps event state and logs |
@@ -64,7 +63,8 @@ node dist/cli.js run --config config.json
 After building the proxy and choosing its configuration, install the current
 user's LaunchAgent. Do not use sudo. The config must be a regular file owned by
 you with no group or other access (for example, `chmod 600 config.json`), and
-the state directory must also be private (`0700`).
+the state directory must also be private (`0700`) and on a local filesystem
+(the SQLite lock is not supported over network storage).
 
 ```bash
 node dist/cli.js service install --config /absolute/path/to/config.json
@@ -85,10 +85,14 @@ available to the service independently. Never put a token in a LaunchAgent.
 The service writes only fixed activity codes, counts and times to
 `~/Library/Application Support/mcp-event-proxy/service.log` (rotated at 256 KiB,
 one previous file retained). It discards child output/error text from these logs.
-Notification Center is notified when events are set aside or a subscription
-stops; macOS notification settings may suppress the notices. Use the existing
+Notification Center is notified when events are set aside, a subscription
+stops, or the proxy cannot safely continue because of a process or storage error.
+Repeated fatal notices are throttled; macOS notification settings may suppress
+notices. Use the existing
 `status` command for detail. Uninstall does not remove queued events or logs.
 Stop the service before starting a foreground run or retrying failed events.
+The registered executable paths are for execution only; switching between foreground
+and service uses the same configured route identity.
 
 ## Targets
 
@@ -104,10 +108,11 @@ A webhook only proves that the other side accepted the event, not that an agent 
 
 Events can carry text written by strangers, and your agent acts with your permissions.
 
-- The agent gets event data in a marked block, after your instructions, and is told not to follow instructions in it. That lowers the risk of prompt injection. It does not remove it, so **allow only the tools the job needs**.
-- Tools you did not allow are refused, since nobody is there to answer a prompt. `bypassPermissions` is not accepted.
-- Event data goes to stdin, never into a command line, and no shell is used.
-- Tokens come from an environment variable or a command, not from the config file. The state file holds event data and is readable only by you.
+- Your instructions go in the system prompt. Event data goes in the message, marked as data, and the agent is told not to follow instructions in it. That lowers the risk of prompt injection. It does not remove it, so **list only the tools the job needs**.
+- For Claude Code, `allowedTools` is the limit. Built-in tools that are not listed are not available, other calls are refused, and your settings files are not loaded, because they could allow more. Listing `Bash(git *)` makes Bash available, and Claude Code also lets it run commands that only read.
+- Three settings loosen this: `permissionMode` `acceptEdits` or `auto`, and `inheritSettings`. `bypassPermissions` is not accepted.
+- Event data goes to stdin, never into a command line. A one-line fixed shell script holds each program until the proxy has noted its process; it never interprets your command or the events.
+- Tokens come from an environment variable or a command, not from the config file. Those variables are not passed on to the agent. The state file holds event data and is readable only by you.
 
 ## Not there yet
 

@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import { parseConfig } from "../src/config.ts";
 import { McpClient } from "../src/mcp.ts";
 import { Proxy } from "../src/proxy.ts";
-import { State } from "../src/state.ts";
+import { State, StorageError } from "../src/state.ts";
 import type { QueuedEvent, TargetContext, TargetResult } from "../src/types.ts";
 import { fakeServer, feed, type Reply, type Rpc, tempDir, until } from "./helpers.ts";
 
@@ -128,4 +128,36 @@ test("the agent's session is remembered between runs", async (t) => {
   await until(() => seen.length === 1, "first"); f.add("e2");
   await until(() => seen.length === 2, "second");
   assert.deepEqual(seen, [undefined, "sess-1"]);
+});
+
+test("when one loop fails for good, the others stop before run() gives up", async (t) => {
+  const dir = tempDir(t); let polls = 0; let stopped = false; const f = feed();
+  const server = await fakeServer(t, (r) => { polls++; return f.answer(r); });
+  const config = parseConfig({
+    stateDir: dir, servers: { s: { url: server.url } },
+    targets: { a: { type: "command", command: ["true"], batchSeconds: 0 }, b: { type: "command", command: ["true"], batchSeconds: 0 } },
+    subscriptions: ["a", "b"].map((x) => ({ id: x, server: "s", event: "thing.changed", target: x })),
+  });
+  const state = new State(join(dir, "state.json")); let bRunning = false;
+  const run: Run = async (_e, ctx) => {
+    if (ctx.target === "a") { await until(() => bRunning, "b runs"); return {}; }
+    bRunning = true;
+    return new Promise((_r, reject) => ctx.signal.addEventListener("abort", () => setTimeout(() => { stopped = true; reject(new Error("x")); }, 50)));
+  };
+  state.complete = () => { throw new Error("disk full"); };
+  const done = new Proxy({ config, state, client: () => new McpClient({ url: server.url, token: async () => undefined }), target: () => ({ run }), log() {}, minPollMs: 1 }).run(new AbortController().signal);
+  const failed = assert.rejects(done, /disk full/);
+  await until(() => Object.values(state.snapshot().subscriptions).filter((s) => s.cursor).length === 2, "both polled"); f.add("e");
+  await failed;
+  assert.equal(stopped, true);
+  const n = polls; await new Promise((r) => setTimeout(r, 50)); assert.equal(polls, n);
+});
+
+test("a failed save while polling stops the proxy instead of going on with old state", async (t) => {
+  const f = feed(); const dir = tempDir(t); const server = await fakeServer(t, f.answer);
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url } }, targets: { a: { type: "command", command: ["true"] } }, subscriptions: [{ id: "sub", server: "s", event: "thing.changed", target: "a" }] });
+  const state = new State(join(dir, "state.json"));
+  state.recordPoll = () => { throw new StorageError("fsync failed"); };
+  await assert.rejects(new Proxy({ config, state, client: () => new McpClient({ url: server.url, token: async () => undefined }), target: () => ({ run: async () => ({}) }), log() {}, minPollMs: 1, retryBaseMs: 1 }).run(new AbortController().signal), /fsync failed/);
+  assert.equal(server.calls.length, 1);
 });

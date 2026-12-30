@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   configuredService, createManifest, installService, notificationArguments,
-  paths, readManifest, serviceStatus, uninstallService, type ServiceEnvironment,
+  paths, readManifest, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
 import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-activity.ts";
 import { tempDir, until } from "./helpers.ts";
 import { Proxy } from "../src/proxy.ts";
-import { State } from "../src/state.ts";
-import { parseConfig } from "../src/config.ts";
+import { State, StorageError } from "../src/state.ts";
+import { acquireLock } from "../src/lock.ts";
+import { StillRunningError } from "../src/targets/process.ts";
+import { serviceFailure } from "../src/service-run.ts";
+import { parseConfig, routes } from "../src/config.ts";
 import { McpError, type McpClient } from "../src/mcp.ts";
 
 function fixture(t: TestContext) {
@@ -41,6 +44,7 @@ function fixture(t: TestContext) {
   const calls: string[][] = [];
   const e: ServiceEnvironment = {
     home, uid, platform: "darwin", node: process.execPath, cli, cwd: home, path: bin,
+    localDirectory: () => true,
     launchctl(args) {
       calls.push(args);
       if (args[0] === "print" && args[1] === `gui/${uid}`) return { ok: true, stdout: "" };
@@ -79,11 +83,11 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   assert.equal(installService(file, e).changed, false);
   assert.equal(calls.filter((c) => c[0] === "bootstrap").length, 1);
   assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
-  assert.deepEqual(configuredService(manifest, { ...e, path: "/usr/bin:/bin" }).targets.a, {
+  assert.deepEqual(configuredService(manifest, { ...e, path: "/usr/bin:/bin" }).config.targets.a, {
     type: "command", command: [tool, "SECRET-ARGUMENT"], cwd: home,
     maxRunsPerHour: 20, batchSeconds: 2, maxBatch: 25, timeoutMinutes: 60, maxAttempts: 5,
   });
-  assert.equal(configuredService(manifest, { ...e, path: "" }).servers.s!.tokenCommand![0], tool);
+  assert.equal(configuredService(manifest, { ...e, path: "" }).config.servers.s!.tokenCommand![0], tool);
   if (process.platform === "darwin") {
     assert.match(execFileSync("/usr/bin/plutil", ["-lint", "--", p.plist], { encoding: "utf8" }), /OK/);
   }
@@ -102,6 +106,7 @@ test("service refuses unsafe config, root and unmanaged agents; changes require 
   const { e, file, home, config, writeConfig } = f;
   assert.throws(() => installService(file, { ...e, uid: 0 }), /do not use sudo/);
   assert.throws(() => serviceStatus({ ...e, platform: "linux" }), /macOS/);
+  assert.throws(() => installService(file, { ...e, localDirectory: () => false }), /local filesystem/);
   chmodSync(file, 0o644);
   assert.throws(() => installService(file, e), /private/);
   chmodSync(file, 0o600);
@@ -240,4 +245,99 @@ test("stopped subscriptions and dead events reach the desktop reporter without r
   assert.ok(!readFileSync(log, "utf8").includes("PRIVATE"));
   stop.abort();
   await run;
+});
+
+test("resolved service executables use the same route as foreground and keep its waiting work", async (t) => {
+  const f = fixture(t);
+  if (!f) return;
+  const manifest = createManifest(f.file, f.e);
+  const { config, routeMap } = configuredService(manifest, { ...f.e, path: "/usr/bin:/bin" });
+  const raw = parseConfig(f.config);
+  const foreground = routes(raw);
+  assert.deepEqual(routeMap, foreground); // before absolute execution paths
+  assert.notDeepEqual(routes(config), foreground); // target and token programs were pinned
+  const state = new State(join(config.stateDir, "state.json"));
+  const route = foreground.get("private")!;
+  state.subscription("private", route.source);
+  state.recordPoll("private", route, {
+    events: [{ eventId: "waiting", name: "custom" }],
+    cursor: "c", truncated: false,
+  });
+  const stop = new AbortController();
+  const ran: string[] = [];
+  // Use the same core local-disk lock for either invocation.
+  const release = acquireLock(config.stateDir);
+  t.after(release);
+  assert.throws(() => acquireLock(config.stateDir), /already running/);
+  const run = new Proxy({
+    config, state, routeMap,
+    client: () => ({
+      async poll() { return { events: [], cursor: "c", truncated: false, hasMore: false, nextPollMs: 120_000 }; },
+    }) as unknown as McpClient,
+    target: () => ({ async run(events) { ran.push(...events.map((item) => item.event.eventId)); return {}; } }),
+    log() {},
+  }).run(stop.signal);
+  t.after(async () => { stop.abort(); await run; });
+  await until(() => ran.includes("waiting") && state.snapshot().queue.length === 0, "service delivered foreground work");
+  assert.deepEqual(ran, ["waiting"]);
+  assert.equal(state.snapshot().dead.length, 0);
+  stop.abort();
+  await run;
+});
+
+test("configuration quarantine notifies and leaves the original event set aside", async (t) => {
+  const dir = tempDir(t);
+  const parse = (url: string) => parseConfig({
+    stateDir: dir, servers: { s: { url } },
+    targets: { a: { type: "command", command: ["true"], batchSeconds: 0 } },
+    subscriptions: [{ id: "s", server: "s", event: "changed", target: "a" }],
+  });
+  const config = parse("https://new.test");
+  const state = new State(join(dir, "state.json"));
+  const prior = routes(parse("https://old.test")).get("s")!;
+  state.subscription("s", prior.source);
+  state.recordPoll("s", prior, { events: [{ eventId: "old", name: "changed", data: "PRIVATE OLD MESSAGE" }], cursor: "1", truncated: false });
+  const log = join(dir, "service.log");
+  const notices: string[] = [];
+  const stop = new AbortController();
+  const run = new Proxy({
+    config, state, activity: reporter(new ServiceLog(log, process.getuid?.() ?? 1), (kind) => notices.push(kind)),
+    client: () => ({
+      async poll() { return { events: [], cursor: "2", truncated: false, hasMore: false, nextPollMs: 120_000 }; },
+    }) as unknown as McpClient,
+    target: () => ({ async run() { assert.fail("quarantined event must not execute"); } }),
+    log() {},
+  }).run(stop.signal);
+  t.after(async () => { stop.abort(); await run; });
+  await until(() => notices.includes("dead-events"), "quarantine notice");
+  assert.equal(state.snapshot().dead[0]!.event.eventId, "old");
+  assert.doesNotMatch(readFileSync(log, "utf8"), /PRIVATE OLD MESSAGE/);
+  stop.abort();
+  await run;
+});
+
+test("fatal storage and process uncertainty are safely logged and notified, throttled across restarts", (t) => {
+  const dir = tempDir(t);
+  chmodSync(dir, 0o700);
+  const log = join(dir, "service.log");
+  const uid = process.getuid?.() ?? 1;
+  const notices: string[] = [];
+  const make = () => reporter(new ServiceLog(log, uid), (kind) => notices.push(kind));
+  make()(serviceFailure(new StillRunningError("PRIVATE PID FILE AND EVENT")));
+  make()(serviceFailure(new StorageError("PRIVATE FILE ERROR")));
+  assert.deepEqual(notices, ["service-blocked"], "restart notice is throttled");
+  const old = new Date(Date.now() - 6 * 60_000);
+  utimesSync(log + ".blocked", old, old);
+  make()(serviceFailure(new StorageError("PRIVATE FILE ERROR")));
+  assert.deepEqual(notices, ["service-blocked", "service-blocked"]);
+  const text = readFileSync(log, "utf8");
+  assert.doesNotMatch(text, /PRIVATE/);
+  assert.match(text, /"reason":"process"/);
+  assert.match(text, /"reason":"storage"/);
+  assert.ok(notificationArguments("service-blocked")[1]!.includes("protect pending events"));
+});
+
+test("local filesystem check accepts an isolated Mac directory", { skip: process.platform !== "darwin" }, (t) => {
+  // No launchctl or installation: only df in an isolated local temp directory.
+  assert.equal(serviceEnvironment().localDirectory(tempDir(t)), true);
 });
