@@ -1,9 +1,9 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { ServerConfig } from "./config.ts";
 import { OAuth } from "./oauth.ts";
+import { runProcess } from "./targets/process.ts";
 
-const run = promisify(execFile);
+/** How long a token command may take. Tests shorten it. */
+export const tokenLimits = { commandMs: 30_000 };
 
 /** Which OAuth sign-in a server has now. It changes when the person signs out and in again. */
 export function signInOf(name: string, server: ServerConfig, stateDir: string): string | undefined {
@@ -40,8 +40,8 @@ export async function readToken(
   if (server.tokenCommand) {
     const [program, ...args] = server.tokenCommand;
     try {
-      const { stdout } = await run(program!, args, { timeout: 30_000 });
-      if (stdout.trim()) return stdout.trim();
+      const { code, stdout } = await runProcess(program!, args, { cwd: process.cwd(), input: "", signal: AbortSignal.timeout(tokenLimits.commandMs) });
+      if (code === 0 && stdout.trim()) return stdout.trim();
     } catch { /* its error text could contain the secret */ }
     throw new Error(`${name}: the token command did not print a token`);
   }
