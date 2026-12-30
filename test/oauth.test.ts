@@ -12,6 +12,7 @@ import { McpClient } from "../src/mcp.ts";
 import { limits, OAuth, SignInChangedError } from "../src/oauth.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State } from "../src/state.ts";
+import { createTarget } from "../src/targets/index.ts";
 import { signInOfRun } from "../src/token.ts";
 import { fakeServer, tempDir, until } from "./helpers.ts";
 
@@ -374,6 +375,19 @@ test("a webhook delivery counts whatever happens to other sign-ins", async (t) =
   const state = new State(join(dir, "state.json"));
   const run = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => { id = "two"; return {}; } }), log(_l, m) { if (m === "c: done") stop.abort(); }, signInCheckMs: 3_600_000 }).run(stop.signal);
   await run; assert.equal(state.snapshot().queue.length, 0);
+});
+
+test("a delivery on its way may finish when a sign-in change stops the proxy, but not hold it up", async (t) => {
+ for (const answers of [true, false]) {
+  const dir = tempDir(t); let id = "one"; let posts = 0;
+  const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+  const receiver = createServer((req, res) => { posts++; id = "two"; req.resume(); if (answers) setTimeout(() => res.writeHead(204).end(), 300); });
+  await new Promise<void>((r) => receiver.listen(0, "127.0.0.1", r)); t.after(() => { receiver.closeAllConnections(); receiver.close(); });
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url, tokenEnv: "T" }, other: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: { type: "webhook", url: `http://127.0.0.1:${(receiver.address() as AddressInfo).port}/`, batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const state = new State(join(dir, "state.json"));
+  const run = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: (_n, c) => createTarget(c), log() {}, signInCheckMs: 10, finishMs: answers ? 20_000 : 300 }).run(new AbortController().signal);
+  await assert.rejects(run, SignInChangedError); assert.equal(posts, 1); assert.equal(state.snapshot().queue.length, answers ? 0 : 1);
+ }
 });
 
 const two = (dir: string, url: string, type: string) => parseConfig({ stateDir: dir, servers: { s: { url, tokenEnv: "T" }, other: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: type === "claude" ? { type, prompt: "p", cwd: dir } : { type, command: ["x"], batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });

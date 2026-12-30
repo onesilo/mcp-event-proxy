@@ -21,6 +21,7 @@ export interface ProxyOptions {
   minPollMs?: number;
   retryBaseMs?: number;
   signInCheckMs?: number;
+  finishMs?: number;
   now?(): number;
 }
 
@@ -57,6 +58,10 @@ export class Proxy {
   async run(outer: AbortSignal): Promise<void> {
     const failed = new AbortController();
     const signal = AbortSignal.any([outer, failed.signal]);
+    // When a loop fails, a delivery on its way gets a little longer: cut off, it would be sent twice.
+    const late = new AbortController();
+    failed.signal.addEventListener("abort", () => { setTimeout(() => late.abort(), this.o.finishMs ?? 30_000).unref(); });
+    const delivery = AbortSignal.any([outer, late.signal]);
     // Also for targets that are no longer used: their events may be queued for another one.
     for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
       if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
@@ -69,7 +74,7 @@ export class Proxy {
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
-      ...[...used].map((name) => guard(this.workLoop(name, signal))),
+      ...[...used].map((name) => guard(this.workLoop(name, signal, delivery))),
       guard(this.signInLoop(signal)),
     ]);
     if (first !== undefined) throw first;
@@ -126,7 +131,7 @@ export class Proxy {
     }
   }
 
-  private async workLoop(name: string, signal: AbortSignal): Promise<void> {
+  private async workLoop(name: string, signal: AbortSignal, delivery: AbortSignal): Promise<void> {
     const { state, log } = this.o;
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
@@ -162,7 +167,8 @@ export class Proxy {
       let result;
       try {
         result = await target.run(events, {
-          target: name, pidFile, env, sessionId: state.session(name, destination), signal: AbortSignal.any([signal, timeout]),
+          target: name, pidFile, env, sessionId: state.session(name, destination),
+          signal: AbortSignal.any([config.type === "webhook" ? delivery : signal, timeout]),
         });
       } catch (err) {
         if (err instanceof StillRunningError) throw err;
