@@ -109,8 +109,9 @@ export class State {
 
   /** When the next waiting event for this target may be tried. */
   nextAt(target: string): number | undefined {
-    const times = this.data.queue.filter((e) => e.target === target).map((e) => e.notBefore);
-    return times.length ? Math.min(...times) : undefined;
+    let next: number | undefined;
+    for (const e of this.data.queue) if (e.target === target && (next === undefined || e.notBefore < next)) next = e.notBefore;
+    return next;
   }
 
   complete(keys: string[]): void {
