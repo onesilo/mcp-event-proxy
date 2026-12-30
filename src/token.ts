@@ -1,6 +1,6 @@
 import type { ServerConfig } from "./config.ts";
 import { OAuth } from "./oauth.ts";
-import { runProcess } from "./targets/process.ts";
+import { runProcess, StillRunningError } from "./targets/process.ts";
 
 /** How long a token command may take. Tests shorten it. */
 export const tokenLimits = { commandMs: 30_000 };
@@ -42,7 +42,10 @@ export async function readToken(
     try {
       const { code, stdout } = await runProcess(program!, args, { cwd: process.cwd(), input: "", signal: AbortSignal.timeout(tokenLimits.commandMs) });
       if (code === 0 && stdout.trim()) return stdout.trim();
-    } catch { /* its error text could contain the secret */ }
+    } catch (err) {
+      if (err instanceof StillRunningError) throw err;
+      // Its error text could contain the secret.
+    }
     throw new Error(`${name}: the token command did not print a token`);
   }
   return undefined;
