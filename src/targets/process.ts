@@ -131,28 +131,32 @@ async function gone(pid: number, ms: number): Promise<boolean> {
   }
 }
 
-/** Signal the group. False when it cannot be known that every member of it got the signal. */
-function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): boolean {
-  try { process.kill(-pid, name); return true; }
-  // macOS refuses to signal a group in which every process has ended.
-  catch (err) { return process.platform === "darwin" && (err as NodeJS.ErrnoException).code === "EPERM"; }
+/** Signal the group. "failed" when it cannot be known that every member of it got the signal. */
+function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): "sent" | "gone" | "failed" {
+  try { process.kill(-pid, name); return "sent"; }
+  catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    if (code === "ESRCH") return "gone";
+    // macOS refuses to signal a group in which every process has ended.
+    return process.platform === "darwin" && code === "EPERM" ? "sent" : "failed";
+  }
 }
 
 /** Stop every process in the group, and return only when none is left running. */
 export async function stopGroup(pid: number): Promise<void> {
   // Once the group was seen to be gone, return at once: its number may be given
   // to another group, so it must not be looked at or signalled again.
-  if (!groupAlive(pid)) return;
-  signalGroup(pid, "SIGTERM");
+  if (!groupAlive(pid) || signalGroup(pid, "SIGTERM") === "gone") return;
   for (const end = performance.now() + limits.termMs; ;) {
     if (await gone(pid, 200)) return;
     // A process may start another while the list is read, so before SIGKILL
     // the list proves nothing and only shortens the wait.
     if (performance.now() >= end || onlyEnded(pid)) break;
   }
-  const sent = signalGroup(pid, "SIGKILL");
+  const kill = signalGroup(pid, "SIGKILL");
+  if (kill === "gone") return;
   for (const end = performance.now() + limits.killMs; ;) {
-    if (await gone(pid, 200) || (sent && onlyEnded(pid))) return;
+    if (await gone(pid, 200) || (kill === "sent" && onlyEnded(pid))) return;
     if (performance.now() >= end) throw new StillRunningError(`process group ${pid} could not be stopped`);
   }
 }

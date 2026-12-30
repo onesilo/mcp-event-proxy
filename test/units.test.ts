@@ -203,6 +203,13 @@ test("a group is not signalled again once it is gone, and a failed SIGKILL prove
   process.kill = ((_: number, s?: string | number) => { if (s !== 0) sent.push(s); else if (++looks === 2) fail("ESRCH"); return true; }) as typeof process.kill;
   await stopGroup(999_999);
   assert.deepEqual(sent, ["SIGTERM"]); assert.equal(looks, 2);
+  // Gone when the signal itself is sent.
+  for (const last of ["SIGTERM", "SIGKILL"]) {
+    const calls: unknown[] = [];
+    process.kill = ((_: number, s?: string | number) => { calls.push(s); return s === last ? fail("ESRCH") : true; }) as typeof process.kill;
+    await stopGroup(999_999);
+    assert.equal(calls.at(-1), last); assert.equal(calls.filter((s) => s === last).length, 1);
+  }
   // Only ended processes are listed, but SIGKILL did not arrive.
   processTable.read = () => [[999_999, "Z"]];
   process.kill = ((_: number, s?: string | number) => (s === "SIGKILL" ? fail("EINVAL") : true)) as typeof process.kill;
