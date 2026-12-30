@@ -9,7 +9,7 @@ import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { limits, stopGroup, stopLeftover } from "../src/targets/process.ts";
+import { limits, processTable, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
 import { fakeServer, feed, script, tempDir, until } from "./helpers.ts";
@@ -166,6 +166,32 @@ test("a group of which only uncollected processes are left has ended", async (t)
   const pid = Number(await new Promise((r) => parent.stdout.once("data", (d) => r(String(d)))));
   assert.match(execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }), /^Z/);
   await stopGroup(pid);
+});
+
+test("a process list that is refused or incomplete never counts as proof that a run ended", async (t) => {
+  limits.termMs = limits.killMs = 400; const read = processTable.read;
+  t.after(() => { limits.termMs = 10_000; limits.killMs = 5_000; processTable.read = read; });
+  const start = async (code: string) => {
+    const child = spawn(process.execPath, ["-e", `${code};process.stdout.write("x");setInterval(()=>{},1000)`], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* gone */ } });
+    await new Promise((r) => child.stdout.once("data", r)); return child.pid!;
+  };
+  for (const table of [() => { throw new Error("refused"); }, () => []] as (() => [number, string][])[]) {
+    processTable.read = table;
+    const pid = await start('process.on("SIGTERM",()=>{})');
+    await stopGroup(pid); assert.equal(alive(pid), false);
+  }
+  // A list that shows only ended processes too early must not prevent SIGKILL.
+  const pid = await start('process.on("SIGTERM",()=>{})');
+  processTable.read = () => [[pid, "Z"]];
+  await stopGroup(pid); await until(() => !alive(pid), "killed");
+  // What cannot be stopped or seen is reported as still running.
+  const other = await start(""); const kill = process.kill;
+  t.after(() => { process.kill = kill; });
+  processTable.read = () => { throw new Error("refused"); };
+  process.kill = ((p: number, s?: string | number) => (s === 0 ? kill(p, 0) : true)) as typeof process.kill;
+  await assert.rejects(stopGroup(other), StillRunningError);
+  process.kill = kill;
 });
 
 test("a run left over from a target that is no longer used is stopped before any other starts", async (t) => {
