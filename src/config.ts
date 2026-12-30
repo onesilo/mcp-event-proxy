@@ -12,6 +12,8 @@ export interface ServerConfig {
   tokenCommand?: string[];
   /** Sign in with `mcp-event-proxy login <server>`. */
   auth?: "oauth";
+  /** Other origins that may take part in signing in. Only the server's own origin may without this. */
+  authOrigins?: string[];
   /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
   tokenCommandEnv?: string[];
 }
@@ -132,14 +134,19 @@ export function parseConfig(raw: unknown): Config {
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     const s = obj(value, at);
-    known(s, ["url", "auth", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
+    known(s, ["url", "auth", "authOrigins", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
     if ([s.auth, s.tokenEnv, s.tokenCommand].filter((v) => v !== undefined).length > 1) fail(`${at}: use one of auth, tokenEnv and tokenCommand`);
     if (s.auth !== undefined && s.auth !== "oauth") fail(`${at}.auth must be "oauth"`);
+    if (s.authOrigins !== undefined && s.auth === undefined) fail(`${at}.authOrigins needs "auth": "oauth"`);
     if (s.tokenCommandEnv !== undefined && s.tokenCommand === undefined) fail(`${at}.tokenCommandEnv needs tokenCommand`);
     servers[name] = {
       url,
       auth: s.auth as "oauth" | undefined,
+      authOrigins: optional(s.authOrigins, (v) => list(v, `${at}.authOrigins`).map((o) => {
+        if (new URL(httpUrl(o, `${at}.authOrigins`)).origin !== o) fail(`${at}.authOrigins: write only the origin, like https://login.example.com`);
+        return o;
+      })),
       tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
       tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
       tokenCommandEnv: optional(s.tokenCommandEnv, (v) => list(v, `${at}.tokenCommandEnv`)),

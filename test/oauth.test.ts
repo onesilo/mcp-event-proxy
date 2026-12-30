@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -102,9 +102,9 @@ test("signing in gives a token the server accepts, saved for this user only", as
   assert.equal(statSync(file(dir)).mode & 0o777, 0o600);
   // Signing in again is the same app for the server, so the same connection.
   await oauth.login(browser(s)); assert.equal(s.clients.size, 1); assert.equal(await oauth.token(), "access-2");
-  // It is still the same sign-in. After signing out it is another one.
-  const id = oauth.signIn(); assert.ok(id); await oauth.login(browser(s)); assert.equal(oauth.signIn(), id);
-  await oauth.logout(); assert.equal(oauth.signIn(), undefined); await oauth.login(browser(s)); assert.notEqual(oauth.signIn(), id);
+  // It may be another account, so it is another sign-in, on the same registration.
+  const id = oauth.signIn(); assert.ok(id); await oauth.login(browser(s)); assert.notEqual(oauth.signIn(), id);
+  await oauth.logout(); assert.equal(oauth.signIn(), undefined); await oauth.login(browser(s));
   // Saved credentials are never used for another address.
   await assert.rejects(new OAuth("s", "https://elsewhere.test/mcp", dir).token(), /not signed in/);
 });
@@ -242,4 +242,21 @@ test("events, cursor and conversation do not carry over to another sign-in", asy
   assert.deepEqual(state.snapshot().queue.map((e) => e.event.eventId), ["e1"], "the other account's answer is not kept");
   assert.notEqual(at("one").source, at("two").source); assert.notEqual(at("one").destination, at("two").destination);
   assert.equal(state.reconcile(routes(config, () => id)), 1); assert.equal(state.subscription("a", at("two").source).cursor, null);
+});
+
+test("codes and tokens go only to the server's own origin, or to one the person listed", async (t) => {
+  const s = await authServer(t); const other = await authServer(t); const dir = tempDir(t); const never = () => assert.fail("no browser");
+  const url = `${s.origin}/mcp`;
+  s.meta = { token_endpoint: `${other.origin}/token` };
+  await assert.rejects(new OAuth("s", url, dir).login(never), new RegExp(`token endpoint is at ${other.origin}.*authOrigins`));
+  s.meta = {};
+  await new OAuth("s", url, dir, [other.origin]).login(browser(s));
+  // What is saved is checked again before a refresh token is sent there.
+  const saved = JSON.parse(readFileSync(file(dir), "utf8"));
+  writeFileSync(file(dir), JSON.stringify({ ...saved, refreshAt: 1, tokenEndpoint: `${other.origin}/token` }));
+  await assert.rejects(new OAuth("s", url, dir).token(), /not at the server itself/);
+  assert.equal(other.refreshes, 0);
+  const config = (server: object) => () => parseConfig({ servers: { s: { url, ...server } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  assert.doesNotThrow(config({ auth: "oauth", authOrigins: ["https://login.example.com"] }));
+  for (const bad of [{ authOrigins: ["https://login.example.com"] }, { auth: "oauth", authOrigins: ["https://login.example.com/x"] }, { auth: "oauth", authOrigins: ["http://login.example.com"] }]) assert.throws(config(bad), /authOrigins/);
 });

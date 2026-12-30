@@ -23,7 +23,7 @@ interface Client { id: string; secret?: string; redirectUri: string }
 
 interface Credentials {
   version: 1;
-  /** Names this sign-in. It lasts until the person signs out. */
+  /** Names this sign-in. Every login is a new one, because it may be another account. */
   signIn: string;
   /** The server these are for. They are never sent anywhere else. */
   serverUrl: string;
@@ -45,10 +45,13 @@ export class OAuth {
   private readonly url: string;
   private readonly dir: string;
   private readonly file: string;
+  private readonly trust: Trust;
 
-  constructor(name: string, url: string, stateDir: string) {
+  /** `origins`: where else than at the server itself the sign-in may take place. */
+  constructor(name: string, url: string, stateDir: string, origins: string[] = []) {
     this.name = name;
     this.url = url;
+    this.trust = new Trust(url, origins);
     this.dir = join(stateDir, "auth");
     this.file = join(this.dir, `${encodeURIComponent(name)}.json`);
   }
@@ -68,7 +71,7 @@ export class OAuth {
       if (!now) throw this.needsLogin("not signed in");
       if (usable(now)) return now.accessToken;
       if (!now.refreshToken) throw this.needsLogin("the sign-in has ended");
-      const answer = await tokenRequest(secure(now.tokenEndpoint, "token endpoint", isLocal(this.url)), now.client, {
+      const answer = await tokenRequest(this.trust.check(now.tokenEndpoint, "token endpoint"), now.client, {
         grant_type: "refresh_token", refresh_token: now.refreshToken, resource: now.resource,
       });
       if ("error" in answer) {
@@ -84,7 +87,7 @@ export class OAuth {
 
   async login(show: (url: string) => void): Promise<void> {
     const saved = this.load();
-    const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url);
+    const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url, this.trust);
     const known = saved?.issuer === issuer ? saved.client : undefined;
 
     // The same client on the same port keeps this sign-in the same connection
@@ -114,7 +117,7 @@ export class OAuth {
       });
       if ("error" in answer) throw new SignInError(`the server refused the sign-in (${answer.error})`);
       const signedIn: Credentials = {
-        version: 1, signIn: saved?.issuer === issuer ? saved.signIn : randomUUID(), serverUrl: this.url, resource, issuer, client,
+        version: 1, signIn: randomUUID(), serverUrl: this.url, resource, issuer, client,
         tokenEndpoint: endpoints.token, revocationEndpoint: endpoints.revocation,
         ...answer,
       };
@@ -146,7 +149,7 @@ export class OAuth {
   private async revoke(c: Credentials): Promise<boolean> {
     if (!c.revocationEndpoint) return false;
     try {
-      const { ok } = await post(secure(c.revocationEndpoint, "revocation endpoint", isLocal(c.serverUrl)), {
+      const { ok } = await post(this.trust.check(c.revocationEndpoint, "revocation endpoint"), {
         ...(c.refreshToken ? { token: c.refreshToken, token_type_hint: "refresh_token" } : { token: c.accessToken, token_type_hint: "access_token" }),
         ...clientParams(c.client),
       });
@@ -192,9 +195,8 @@ interface Found {
 }
 
 /** Which authorization server speaks for this MCP server, and where its endpoints are. */
-async function discover(serverUrl: string): Promise<Found> {
+async function discover(serverUrl: string, trust: Trust): Promise<Found> {
   const server = new URL(serverUrl);
-  const local = isLocal(serverUrl);
   const probe = await fetch(serverUrl, {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -205,7 +207,7 @@ async function discover(serverUrl: string): Promise<Found> {
   const param = (name: string) => new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, "i").exec(challenge)?.[1];
   const hinted = param("resource_metadata");
   const path = server.pathname === "/" ? "" : server.pathname;
-  const protectedResource = await firstJson(local, hinted ? [hinted] : [
+  const protectedResource = await firstJson(trust, hinted ? [hinted] : [
     `${server.origin}/.well-known/oauth-protected-resource${path}`,
     `${server.origin}/.well-known/oauth-protected-resource`,
   ]);
@@ -216,9 +218,9 @@ async function discover(serverUrl: string): Promise<Found> {
   if (!covers(resource, server)) throw new SignInError("the server's sign-in metadata is for another resource");
   const issuer = (protectedResource.authorization_servers as unknown[] | undefined)?.[0];
   if (typeof issuer !== "string") throw new SignInError("the server names no authorization server");
-  const at = new URL(secure(issuer, "authorization server", local));
+  const at = new URL(trust.check(issuer, "authorization server"));
   const under = at.pathname.replace(/\/$/, "");
-  const meta = await firstJson(local, [
+  const meta = await firstJson(trust, [
     `${at.origin}/.well-known/oauth-authorization-server${under}`,
     `${at.origin}/.well-known/openid-configuration${under}`,
     ...(under ? [`${at.origin}${under}/.well-known/openid-configuration`] : []),
@@ -233,7 +235,7 @@ async function discover(serverUrl: string): Promise<Found> {
   const endpoint = (kind: string): string => {
     const value = meta[`${kind}_endpoint`];
     if (typeof value !== "string") throw new SignInError(`the authorization server has no ${kind} endpoint`);
-    return secure(value, `${kind} endpoint`, local);
+    return trust.check(value, `${kind} endpoint`);
   };
   const endpoints = {
     authorization: endpoint("authorization"), token: endpoint("token"), registration: endpoint("registration"),
@@ -252,20 +254,34 @@ function covers(resource: string, server: URL): boolean {
 const isLocal = (url: string) => ["127.0.0.1", "[::1]", "localhost"].includes(new URL(url).hostname);
 
 /**
- * HTTPS only. Plain HTTP is for a server on this computer that the person
- * configured, so a remote server cannot send us to a local program.
+ * Which addresses may take part in signing in. A server's metadata is not
+ * enough to send codes and tokens somewhere: it must be the server's own
+ * origin, or one the person listed. Plain HTTP is only for a server on this
+ * computer.
  */
-function secure(url: string, what: string, local: boolean): string {
-  let u: URL;
-  try { u = new URL(url); } catch { throw new SignInError(`the ${what} address is not a URL`); }
-  if (u.protocol !== "https:" && !(u.protocol === "http:" && local && isLocal(url))) throw new SignInError(`the ${what} address must use https`);
-  if (u.username || u.password || u.hash) throw new SignInError(`the ${what} address has parts it must not have`);
-  return url;
+class Trust {
+  private readonly origins: Set<string>;
+  private readonly local: boolean;
+  constructor(serverUrl: string, others: string[]) {
+    this.origins = new Set([new URL(serverUrl).origin, ...others]);
+    this.local = isLocal(serverUrl);
+  }
+
+  check(url: string, what: string): string {
+    let u: URL;
+    try { u = new URL(url); } catch { throw new SignInError(`the ${what} address is not a URL`); }
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && this.local && isLocal(url))) throw new SignInError(`the ${what} address must use https`);
+    if (u.username || u.password || u.hash) throw new SignInError(`the ${what} address has parts it must not have`);
+    if (!this.origins.has(u.origin)) {
+      throw new SignInError(`the ${what} is at ${u.origin}, not at the server itself; if you trust it, add it to the server's "authOrigins"`);
+    }
+    return url;
+  }
 }
 
-async function firstJson(local: boolean, urls: string[]): Promise<Json | undefined> {
+async function firstJson(trust: Trust, urls: string[]): Promise<Json | undefined> {
   for (const url of urls) {
-    const response = await fetch(secure(url, "metadata", local), {
+    const response = await fetch(trust.check(url, "metadata"), {
       redirect: "error", headers: { accept: "application/json" }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     const body = await response.json().catch(() => undefined) as unknown;

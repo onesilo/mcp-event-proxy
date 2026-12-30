@@ -42,7 +42,7 @@ async function main(): Promise<void> {
   const oauth = (): OAuth => {
     const name = server();
     if (config.servers[name]!.auth !== "oauth") throw new Error(`servers.${name} needs "auth": "oauth" for this`);
-    return new OAuth(name, config.servers[name]!.url, config.stateDir);
+    return new OAuth(name, config.servers[name]!.url, config.stateDir, config.servers[name]!.authOrigins);
   };
 
   switch (command) {
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
         console.log(`Opening your browser to sign in. If it does not open, go to:\n\n${url}\n`);
         openBrowser(url);
       });
-      console.log(`Signed in. To use another account later, run "logout ${argument}" first.`);
+      console.log('Signed in. Events from an earlier sign-in are set aside; "retry --adopt" queues them again.');
       return;
     }
     case "logout": {
