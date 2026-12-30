@@ -194,6 +194,21 @@ test("a process list that is refused or incomplete never counts as proof that a 
   process.kill = kill;
 });
 
+test("a group is not signalled again once it is gone, and a failed SIGKILL proves nothing", async (t) => {
+  limits.termMs = limits.killMs = 400; const kill = process.kill; const read = processTable.read;
+  t.after(() => { limits.termMs = 10_000; limits.killMs = 5_000; process.kill = kill; processTable.read = read; });
+  const fail = (code: string) => { throw Object.assign(new Error(code), { code }); };
+  // Gone at the second look; the number then belongs to a new group.
+  let looks = 0; const sent: unknown[] = [];
+  process.kill = ((_: number, s?: string | number) => { if (s !== 0) sent.push(s); else if (++looks === 2) fail("ESRCH"); return true; }) as typeof process.kill;
+  await stopGroup(999_999);
+  assert.deepEqual(sent, ["SIGTERM"]); assert.equal(looks, 2);
+  // Only ended processes are listed, but SIGKILL did not arrive.
+  processTable.read = () => [[999_999, "Z"]];
+  process.kill = ((_: number, s?: string | number) => (s === "SIGKILL" ? fail("EINVAL") : true)) as typeof process.kill;
+  await assert.rejects(stopGroup(999_999), StillRunningError);
+});
+
 test("a run left over from a target that is no longer used is stopped before any other starts", async (t) => {
   const dir = tempDir(t); const copy = join(dir, "copy"); const pidFile = join(dir, "old.pid");
   const bin = script(dir, "c", `require("fs").copyFileSync(${JSON.stringify(pidFile)},${JSON.stringify(copy)});setInterval(()=>{},1000)`);

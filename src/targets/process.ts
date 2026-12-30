@@ -122,29 +122,39 @@ function onlyEnded(pid: number): boolean {
   } catch { return false; }
 }
 
-/** Wait until `done`, or for `ms`. The clock of the computer may be changed meanwhile, so it is not used. */
-async function wait(ms: number, done: (round: number) => boolean): Promise<boolean> {
-  const end = performance.now() + ms;
-  for (let round = 1; performance.now() < end; round++) {
-    if (done(round)) return true;
+/** Wait for the group to be gone. The clock of the computer may be changed meanwhile, so it is not used. */
+async function gone(pid: number, ms: number): Promise<boolean> {
+  for (const end = performance.now() + ms; ;) {
+    if (!groupAlive(pid)) return true;
+    if (performance.now() >= end) return false;
     await new Promise((r) => setTimeout(r, 20));
   }
-  return done(0);
+}
+
+/** Signal the group. False when it cannot be known that every member of it got the signal. */
+function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): boolean {
+  try { process.kill(-pid, name); return true; }
+  // macOS refuses to signal a group in which every process has ended.
+  catch (err) { return process.platform === "darwin" && (err as NodeJS.ErrnoException).code === "EPERM"; }
 }
 
 /** Stop every process in the group, and return only when none is left running. */
 export async function stopGroup(pid: number): Promise<void> {
-  // Reading every process is slow, so it is not done in each round.
-  const over = (round: number) => !groupAlive(pid) || (round % 10 === 0 && onlyEnded(pid));
-  // A process may start another while the list is read, so the list proves
-  // nothing until SIGKILL has reached the whole group. Before that it only
-  // shortens the wait.
-  for (const [name, ms] of [["SIGTERM", limits.termMs], ["SIGKILL", limits.killMs]] as const) {
-    if (!groupAlive(pid)) return;
-    try { process.kill(-pid, name); } catch { /* checked below */ }
-    if (await wait(ms, over) && (name === "SIGKILL" || !groupAlive(pid))) return;
+  // Once the group was seen to be gone, return at once: its number may be given
+  // to another group, so it must not be looked at or signalled again.
+  if (!groupAlive(pid)) return;
+  signalGroup(pid, "SIGTERM");
+  for (const end = performance.now() + limits.termMs; ;) {
+    if (await gone(pid, 200)) return;
+    // A process may start another while the list is read, so before SIGKILL
+    // the list proves nothing and only shortens the wait.
+    if (performance.now() >= end || onlyEnded(pid)) break;
   }
-  throw new StillRunningError(`process group ${pid} could not be stopped`);
+  const sent = signalGroup(pid, "SIGKILL");
+  for (const end = performance.now() + limits.killMs; ;) {
+    if (await gone(pid, 200) || (sent && onlyEnded(pid))) return;
+    if (performance.now() >= end) throw new StillRunningError(`process group ${pid} could not be stopped`);
+  }
 }
 
 /**
@@ -201,7 +211,7 @@ export async function stopLeftover(file: string): Promise<boolean> {
     // run, or a later group that was given the same number. Wait for it to end,
     // but never stop something we cannot identify.
     if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
-    else if ((now === "" || !saved.startedAt) && !(await wait(limits.termMs, () => !groupAlive(pid)))) {
+    else if ((now === "" || !saved.startedAt) && !(await gone(pid, limits.termMs))) {
       throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
     }
   }
