@@ -57,7 +57,7 @@ async function authServer(t: TestContext) {
         if (form.grant_type === "refresh_token") {
           s.refreshes++;
           if (form.refresh_token !== s.refresh || form.client_secret !== "shh") { json(400, { error: "invalid_grant" }); return; }
-          setTimeout(issue, s.slowMs); return;
+          s.refresh = "used"; setTimeout(issue, s.slowMs); return;
         }
         const asked = s.codes.get(form.code!); s.codes.delete(form.code!);
         const challenge = createHash("sha256").update(form.code_verifier ?? "").digest("base64url");
@@ -343,6 +343,8 @@ test("a client the server no longer knows is registered again", async (t) => {
   s.tokenStatus = 401; s.tokenError = "invalid_client"; await assert.rejects(oauth.token(), /has ended; run/);
   s.tokenStatus = 0; await oauth.login(browser(s)); assert.equal(s.clients.size, 2);
   await oauth.login(browser(s)); assert.equal(s.clients.size, 2, "the new one is kept");
+  s.tokenStatus = 401; await assert.rejects(oauth.login(browser(s)), /refused the sign-in \(invalid_client\)/);
+  s.tokenStatus = 0; await oauth.login(browser(s)); assert.equal(s.clients.size, 3, "also when signing in finds out");
 });
 
 test("a token without a useful life is kept until the server refuses it", async (t) => {
@@ -355,6 +357,23 @@ test("a saved token is not used from a directory that others can change", async 
   const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); await oauth.login(browser(s));
   for (const d of [dir, join(dir, "auth")]) { chmodSync(d, 0o777); await assert.rejects(oauth.token(), /yours alone/); assert.throws(() => oauth.signIn(), /yours alone/); chmodSync(d, 0o700); }
   renameSync(join(dir, "auth"), join(dir, "moved")); symlinkSync(join(dir, "moved"), join(dir, "auth")); await assert.rejects(oauth.token(), /yours alone/);
+});
+
+test("a login does not replace one for another address that finished meanwhile", async (t) => {
+  const a = await authServer(t); const b = await authServer(t); const dir = tempDir(t);
+  const first = new OAuth("s", `${a.origin}/mcp`, dir); const second = new OAuth("s", `${b.origin}/mcp`, dir);
+  await assert.rejects(first.login((url) => { void second.login(browser(b)).then(() => browser(a)(url)); }), /nothing was saved/);
+  assert.ok(second.signIn()); assert.equal(await second.token(), "access-1"); assert.deepEqual(a.revoked, ["refresh-1"]);
+  await first.login(browser(a)); assert.ok(first.signIn(), "a later one does replace it");
+});
+
+test("a webhook delivery counts whatever happens to other sign-ins", async (t) => {
+  const dir = tempDir(t); let id = "one"; const stop = new AbortController();
+  const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url, tokenEnv: "T" }, other: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: { type: "webhook", url: "https://z.test/", batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const state = new State(join(dir, "state.json"));
+  const run = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => { id = "two"; return {}; } }), log(_l, m) { if (m === "c: done") stop.abort(); }, signInCheckMs: 3_600_000 }).run(stop.signal);
+  await run; assert.equal(state.snapshot().queue.length, 0);
 });
 
 const two = (dir: string, url: string, type: string) => parseConfig({ stateDir: dir, servers: { s: { url, tokenEnv: "T" }, other: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: type === "claude" ? { type, prompt: "p", cwd: dir } : { type, command: ["x"], batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
