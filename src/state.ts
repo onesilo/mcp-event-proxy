@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readPrivate, saveJson } from "./files.ts";
 import type { EventOccurrence, QueuedEvent, Route } from "./types.ts";
 
 const SEEN_LIMIT = 2000;
@@ -29,6 +28,11 @@ interface Data {
  * memory may then be older than the disk, so this object must not be used again.
  */
 export class StorageError extends Error {}
+
+const HOUR = 3_600_000;
+
+/** When an event may be tried. No delay is this long, so a later time was saved before the clock was set back. */
+const due = (e: QueuedEvent, now: number) => (e.notBefore > now + HOUR ? 0 : e.notBefore);
 
 const sameRoute = (a: Route, b: Route | undefined) =>
   b !== undefined && a.target === b.target && a.source === b.source && a.destination === b.destination;
@@ -104,13 +108,17 @@ export class State {
   }
 
   ready(target: string, now: number, max: number): QueuedEvent[] {
-    return this.data.queue.filter((e) => e.target === target && e.notBefore <= now).slice(0, max);
+    return this.data.queue.filter((e) => e.target === target && due(e, now) <= now).slice(0, max);
   }
 
   /** When the next waiting event for this target may be tried. */
-  nextAt(target: string): number | undefined {
+  nextAt(target: string, now: number): number | undefined {
     let next: number | undefined;
-    for (const e of this.data.queue) if (e.target === target && (next === undefined || e.notBefore < next)) next = e.notBefore;
+    for (const e of this.data.queue) {
+      if (e.target !== target) continue;
+      const at = due(e, now);
+      if (next === undefined || at < next) next = at;
+    }
     return next;
   }
 
@@ -169,14 +177,14 @@ export class State {
     const begun = new Set(keys);
     this.mutate((d) => {
       for (const e of d.queue) if (begun.has(e.key)) e.starts++;
-      d.runs[target] = [...(d.runs[target] ?? []).filter((t) => t > now - 3_600_000), now];
+      d.runs[target] = [...(d.runs[target] ?? []).filter((t) => t > now - HOUR && t <= now + HOUR), now];
     });
   }
 
   /** Epoch ms when a run is allowed again, or 0 for now. */
   runAllowedAt(target: string, perHour: number, now: number): number {
-    const recent = (this.data.runs[target] ?? []).filter((t) => t > now - 3_600_000);
-    return recent.length < perHour ? 0 : recent[recent.length - perHour]! + 3_600_000;
+    const recent = (this.data.runs[target] ?? []).filter((t) => t > now - HOUR && t <= now + HOUR);
+    return recent.length < perHour ? 0 : recent[recent.length - perHour]! + HOUR;
   }
 
   snapshot(): Readonly<Data> { return this.data; }
@@ -186,7 +194,7 @@ export class State {
     const next = structuredClone(this.data);
     change(next);
     if (persist) {
-      try { save(this.file, next); }
+      try { saveJson(this.file, next); }
       catch (err) {
         this.broken = true;
         throw new StorageError(`the state could not be saved: ${(err as Error).message}`);
@@ -203,29 +211,10 @@ function setAside(d: Data, match: (e: QueuedEvent) => boolean, reason: string): 
 }
 
 function load(file: string): Data {
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    return { version: 2, subscriptions: {}, queue: [], dead: [], sessions: {}, runs: {} };
-  }
+  const text = readPrivate(file);
+  if (text === undefined) return { version: 2, subscriptions: {}, queue: [], dead: [], sessions: {}, runs: {} };
   const data = JSON.parse(text) as Data;
   // Version 1 was only ever a prototype, and its event ids could collide.
   if (data.version !== 2) throw new Error(`${file} was written by another version of mcp-event-proxy; move it away to start again`);
   return data;
-}
-
-function save(file: string, data: Data): void {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeFileSync(fd, JSON.stringify(data));
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
-  renameSync(tmp, file);
-  // The rename itself must reach the disk too.
-  const dir = openSync(dirname(file), "r");
-  try { fsyncSync(dir); } finally { closeSync(dir); }
 }

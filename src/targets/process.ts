@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readPrivate } from "../files.ts";
 
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 
@@ -103,7 +104,7 @@ function stat(pid: number | string): string[] {
 export const processTable = {
   read(): [group: number, state: string][] {
     if (process.platform !== "linux") {
-      return execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 })
+      return execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 })
         .trim().split("\n").map((line) => { const [group, state] = line.trim().split(/\s+/); return [Number(group), state ?? ""]; });
     }
     return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((name) => { const [state, , group] = stat(name); return [Number(group), state ?? ""]; });
@@ -184,7 +185,7 @@ function startedAt(pid: number): string {
   if (process.platform === "linux") return stat(pid)[19] ?? "";
   try {
     return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
-      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
     }).trim();
   }
   catch (err) {
@@ -197,7 +198,7 @@ function startedAt(pid: number): string {
 function bootId(): string {
   try {
     return (process.platform === "linux" ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8")
-      : execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })).trim();
+      : execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL" })).trim();
   } catch { return ""; }
 }
 
@@ -210,9 +211,8 @@ function recordProcess(file: string, pid: number): void {
  * Stop it before its events run again. Throws when that cannot be made certain.
  */
 export async function stopLeftover(file: string): Promise<boolean> {
-  let text: string;
-  try { text = readFileSync(file, "utf8"); }
-  catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; }
+  const text = readPrivate(file);
+  if (text === undefined) return false;
   let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown } = {};
   // An unreadable note was cut off while being written, before the program started.
   try { saved = JSON.parse(text); } catch { /* handled as no process */ }

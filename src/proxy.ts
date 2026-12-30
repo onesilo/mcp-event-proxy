@@ -98,7 +98,7 @@ export class Proxy {
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {
-      const at = state.nextAt(name);
+      const at = state.nextAt(name, this.now());
       if (at === undefined || at > this.now()) {
         await this.idle(name, at === undefined ? undefined : at - this.now(), signal);
         continue;

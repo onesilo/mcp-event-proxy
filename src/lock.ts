@@ -1,6 +1,10 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { privateDir } from "./files.ts";
+
+// Node closes a database that nothing refers to any more, and that would let go of the lock.
+const held = new Set<DatabaseSync>();
 
 /**
  * One proxy per state directory: two would overwrite each other's state.
@@ -10,7 +14,8 @@ import { DatabaseSync } from "node:sqlite";
  * to judge and no moment when two processes both think they took it over.
  */
 export function acquireLock(dir: string): () => void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // What is in here decides which processes are stopped, so nobody else may write to it.
+  privateDir(dir);
   const file = join(dir, "lock.db");
   const db = new DatabaseSync(file);
   try {
@@ -21,5 +26,6 @@ export function acquireLock(dir: string): () => void {
     if (/locked|busy/i.test((err as Error).message)) throw new Error("already running for this state directory");
     throw err;
   }
-  return () => db.close();
+  held.add(db);
+  return () => { if (held.delete(db)) db.close(); };
 }

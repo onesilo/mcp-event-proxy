@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig } from "../src/config.ts";
+import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig, type ServerConfig } from "../src/config.ts";
 import { McpClient } from "../src/mcp.ts";
 import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
 import { limits, processTable, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
+import { readToken, tokenLimits } from "../src/token.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
 import { fakeServer, feed, script, tempDir, until } from "./helpers.ts";
@@ -99,7 +100,7 @@ test("a run is over only when a child that ignores SIGTERM is gone too", async (
 test("a leftover run is stopped only when it is certain that it is ours", async (t) => {
   limits.termMs = 200; t.after(() => { limits.termMs = 10_000; });
   const dir = tempDir(t); const pidFile = join(dir, "c.pid");
-  const note = (pid: number, startedAt: string, extra: object = {}) => writeFileSync(pidFile, JSON.stringify({ pid, startedAt, ...extra }));
+  const note = (pid: number, startedAt: string, extra: object = {}) => writeFileSync(pidFile, JSON.stringify({ pid, startedAt, ...extra }), { mode: 0o600 });
   // The parent is gone and only its child is left: that could be anyone's group.
   const parent = spawn(stubborn(dir, "process.exit(0)"), [], { detached: true, stdio: "ignore" });
   const exited = new Promise((r) => parent.once("exit", r));
@@ -122,13 +123,13 @@ test("a note from before a restart of the computer is dropped; a changed clock i
   run.catch(() => {});
   await until(() => existsSync(copy) && readFileSync(copy, "utf8") !== "", "running");
   const saved = JSON.parse(readFileSync(copy, "utf8")); assert.ok(saved.boot); assert.ok(saved.startedAt);
-  writeFileSync(pidFile, JSON.stringify({ ...saved, boot: "another" }));
+  writeFileSync(pidFile, JSON.stringify({ ...saved, boot: "another" }), { mode: 0o600 });
   assert.equal(await stopLeftover(pidFile), false); assert.equal(alive(saved.pid), true);
   // Written under another clock, locale and time zone, it is still recognized and stopped.
   const before = { TZ: process.env.TZ, LC_ALL: process.env.LC_ALL };
   process.env.TZ = "Asia/Tokyo"; process.env.LC_ALL = "de_DE.UTF-8";
   t.after(() => { for (const [k, v] of Object.entries(before)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
-  writeFileSync(pidFile, JSON.stringify(saved));
+  writeFileSync(pidFile, JSON.stringify(saved), { mode: 0o600 });
   assert.equal(await stopLeftover(pidFile), true); assert.equal(alive(saved.pid), false);
   stop.abort(); await assert.rejects(run);
 });
@@ -171,7 +172,7 @@ test("a group of which only uncollected processes are left has ended", async (t)
   t.after(() => { processTable.read = read; process.kill = kill; });
   const sent: unknown[] = [];
   process.kill = ((_: number, s?: string | number) => { if (s !== 0) sent.push(s); return true; }) as typeof process.kill;
-  const note = () => writeFileSync(file, JSON.stringify({ pid: 999_999, startedAt: "x" }));
+  const note = () => writeFileSync(file, JSON.stringify({ pid: 999_999, startedAt: "x" }), { mode: 0o600 });
   processTable.read = () => [[999_999, "Z"]]; note();
   assert.equal(await stopLeftover(file), false); assert.equal(existsSync(file), false);
   // One list without the running process is not enough.
@@ -355,10 +356,10 @@ test("another webhook secret is another destination", () => {
 test("a very long backlog can be set aside and queued again", (t) => {
   const file = join(tempDir(t), "state.json");
   const e = { subscription: "s", ...to(), kind: "event", event: ev("e"), queuedAt: "", attempts: 0, starts: 0, notBefore: 0 };
-  writeFileSync(file, JSON.stringify({ version: 2, subscriptions: {}, queue: Array.from({ length: 200_000 }, (_, i) => ({ ...e, key: String(i) })), dead: [], sessions: {}, runs: {} }));
+  writeFileSync(file, JSON.stringify({ version: 2, subscriptions: {}, queue: Array.from({ length: 200_000 }, (_, i) => ({ ...e, key: String(i) })), dead: [], sessions: {}, runs: {} }), { mode: 0o600 });
   const state = new State(file); assert.equal(state.reconcile(new Map()), 200_000);
   assert.equal(state.retryDead(new Map([["s", to()]])).queued, 200_000);
-  assert.equal(state.nextAt("t"), 0); assert.equal(state.nextAt("other"), undefined);
+  assert.equal(state.nextAt("t", 1), 0); assert.equal(state.nextAt("other", 1), undefined);
   assert.equal(state.fail(state.snapshot().queue.map((q) => q.key), "x", () => null).length, 200_000);
 });
 
@@ -399,8 +400,8 @@ test("a gap and a started run survive a crash", (t) => {
 test("only one of many processes gets the lock, and a killed one lets go of it", async (t) => {
   const dir = join(tempDir(t), "state");
   const lock = JSON.stringify(join(import.meta.dirname, "../src/lock.ts"));
-  const source = `const {acquireLock}=await import(${lock});try{acquireLock(${JSON.stringify(dir)});console.log("got")}catch(e){console.log(e.message)}setInterval(()=>{},1000)`;
-  const start = () => { const p = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", source]); t.after(() => p.kill("SIGKILL")); return { p, said: new Promise<string>((r) => p.stdout.once("data", (d) => r(String(d).trim()))) }; };
+  const source = `const {acquireLock}=await import(${lock});try{acquireLock(${JSON.stringify(dir)});gc();await new Promise((r)=>setTimeout(r,20));console.log("got")}catch(e){console.log(e.message)}setInterval(()=>{},1000)`;
+  const start = () => { const p = spawn(process.execPath, ["--expose-gc", "--no-warnings", "--input-type=module", "-e", source]); t.after(() => p.kill("SIGKILL")); return { p, said: new Promise<string>((r) => p.stdout.once("data", (d) => r(String(d).trim()))) }; };
   const all = Array.from({ length: 6 }, start); const said = await Promise.all(all.map((x) => x.said));
   assert.equal(said.filter((s) => s === "got").length, 1, said.join(" | "));
   assert.equal(said.filter((s) => s.startsWith("already running")).length, 5, said.join(" | "));
@@ -432,4 +433,31 @@ test("killed in the middle of a run, the real program delivers the event after a
   assert.equal(JSON.parse(lines()[1]!).events[0].earlierRuns, 1);
   const closed = new Promise((r) => second.once("exit", r)); second.kill("SIGTERM");
   assert.equal(await closed, 0);
+});
+
+test("a clock that was set back does not hold events or runs", (t) => {
+  const state = new State(join(tempDir(t), "state.json")); const later = 1e12 + 5 * 86_400_000;
+  state.subscription("s", "x"); state.recordPoll("s", to(), { events: [ev("e")], cursor: "c", truncated: false });
+  const key = state.snapshot().queue[0]!.key;
+  state.startRun("t", [key], later); state.fail([key], "x", () => later + 60_000);
+  assert.equal(state.nextAt("t", later), later + 60_000); assert.equal(state.runAllowedAt("t", 1, later), later + 3_600_000);
+  assert.equal(state.nextAt("t", 1e12), 0); assert.equal(state.ready("t", 1e12, 5).length, 1); assert.equal(state.runAllowedAt("t", 1, 1e12), 0);
+});
+
+test("a state directory that others can use, or a link to one, is refused", (t) => {
+  const dir = join(tempDir(t), "state"); acquireLock(dir)();
+  symlinkSync(dir, `${dir}-link`); assert.throws(() => acquireLock(`${dir}-link`), /yours alone/);
+  chmodSync(dir, 0o755); assert.throws(() => acquireLock(dir), /yours alone/); chmodSync(dir, 0o700);
+  const file = join(dir, "state.json"); new State(file).subscription("s", "x"); chmodSync(file, 0o666);
+  assert.throws(() => new State(file), /yours alone/);
+});
+
+test("a token command that ignores its time limit is stopped", async (t) => {
+  limits.termMs = 200; tokenLimits.commandMs = 800; t.after(() => { limits.termMs = 10_000; tokenLimits.commandMs = 30_000; });
+  const dir = tempDir(t); const pid = join(dir, "pid");
+  const server = (code: string) => ({ url: "https://x.test/mcp", tokenCommand: [script(dir, "tok", code)] }) as ServerConfig;
+  assert.equal(await readToken("s", server('console.log("abc")')), "abc");
+  await assert.rejects(readToken("s", server('console.log("abc");process.exitCode=1')), /did not print a token/);
+  await assert.rejects(readToken("s", server(`process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pid)},String(process.pid));setInterval(()=>{},1000)`)), /did not print a token/);
+  assert.equal(alive(Number(readFileSync(pid, "utf8"))), false);
 });
