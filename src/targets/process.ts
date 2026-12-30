@@ -66,14 +66,16 @@ export async function runProcess(command: string, args: string[], opts: {
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([closed, new Promise((r) => { timer = setTimeout(r, limits.drainMs); })]);
     clearTimeout(timer);
-    child.stdout.destroy();
-    child.stderr.destroy();
     return { code: result.code, ...out };
   } catch (err) {
     if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid);
     throw err;
   } finally {
     opts.signal.removeEventListener("abort", stop);
+    // However the run ended, an open pipe must not keep the proxy itself alive.
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
   }
 }
 
