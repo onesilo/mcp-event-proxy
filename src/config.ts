@@ -1,0 +1,222 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+
+export interface ServerConfig {
+  url: string;
+  /** Name of the environment variable that holds the bearer token. */
+  tokenEnv?: string;
+  /** Program that prints the bearer token, e.g. a password manager's CLI. */
+  tokenCommand?: string[];
+}
+
+export interface SubscriptionConfig {
+  id: string;
+  server: string;
+  event: string;
+  arguments: Record<string, unknown>;
+  target: string;
+  /** After a long time offline, skip events older than this. */
+  maxAgeMinutes?: number;
+}
+
+interface CommonTarget {
+  /** Most runs in any hour. Stops two agents from waking each other forever. */
+  maxRunsPerHour: number;
+  /** Wait this long after an event, so a burst becomes one run. */
+  batchSeconds: number;
+  maxBatch: number;
+  timeoutMinutes: number;
+  maxAttempts: number;
+}
+export interface ClaudeTargetConfig extends CommonTarget {
+  type: "claude";
+  prompt: string;
+  cwd: string;
+  command: string;
+  permissionMode: string;
+  allowedTools: string[];
+  disallowedTools: string[];
+  model?: string;
+  mcpConfig?: string;
+  maxBudgetUsd?: number;
+  /** Continue one conversation across events. */
+  keepSession: boolean;
+}
+export interface CommandTargetConfig extends CommonTarget {
+  type: "command";
+  command: string[];
+  cwd: string;
+}
+export interface WebhookTargetConfig extends CommonTarget {
+  type: "webhook";
+  url: string;
+  /** Environment variable with a Standard Webhooks secret (`whsec_...`). */
+  secretEnv?: string;
+}
+export type TargetConfig = ClaudeTargetConfig | CommandTargetConfig | WebhookTargetConfig;
+
+export interface Config {
+  stateDir: string;
+  servers: Record<string, ServerConfig>;
+  targets: Record<string, TargetConfig>;
+  subscriptions: SubscriptionConfig[];
+}
+
+export class ConfigError extends Error {}
+
+export function defaultConfigPath(): string {
+  return process.env.MCP_EVENT_PROXY_CONFIG
+    ?? join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "mcp-event-proxy", "config.json");
+}
+
+export function loadConfig(file: string): Config {
+  let raw: unknown;
+  try { raw = JSON.parse(readFileSync(file, "utf8")); }
+  catch (err) { throw new ConfigError(`cannot read ${file}: ${(err as Error).message}`); }
+  return parseConfig(raw);
+}
+
+type Obj = Record<string, unknown>;
+
+export function parseConfig(raw: unknown): Config {
+  const root = obj(raw, "config");
+  known(root, ["$schema", "stateDir", "servers", "targets", "subscriptions"], "config");
+
+  const servers: Config["servers"] = {};
+  for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
+    const at = `servers.${name}`;
+    const s = obj(value, at);
+    known(s, ["url", "tokenEnv", "tokenCommand"], at);
+    const url = httpUrl(s.url, `${at}.url`);
+    if (s.tokenEnv !== undefined && s.tokenCommand !== undefined) fail(`${at}: use tokenEnv or tokenCommand, not both`);
+    servers[name] = {
+      url,
+      tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
+      tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
+    };
+  }
+
+  const targets: Config["targets"] = {};
+  for (const [name, value] of Object.entries(obj(root.targets, "targets"))) targets[name] = target(value, `targets.${name}`);
+
+  if (!Array.isArray(root.subscriptions) || root.subscriptions.length === 0) fail("subscriptions must be a list with at least one entry");
+  const ids = new Set<string>();
+  const subscriptions = (root.subscriptions as unknown[]).map((value, i): SubscriptionConfig => {
+    const at = `subscriptions[${i}]`;
+    const s = obj(value, at);
+    known(s, ["id", "server", "event", "arguments", "target", "maxAgeMinutes"], at);
+    const id = str(s.id, `${at}.id`);
+    if (ids.has(id)) fail(`${at}.id "${id}" is used twice`);
+    ids.add(id);
+    const server = str(s.server, `${at}.server`);
+    if (!Object.hasOwn(servers, server)) fail(`${at}.server "${server}" is not in servers`);
+    const to = str(s.target, `${at}.target`);
+    if (!Object.hasOwn(targets, to)) fail(`${at}.target "${to}" is not in targets`);
+    return {
+      id, server, target: to, event: str(s.event, `${at}.event`),
+      arguments: s.arguments === undefined ? {} : obj(s.arguments, `${at}.arguments`),
+      maxAgeMinutes: optional(s.maxAgeMinutes, (v) => num(v, `${at}.maxAgeMinutes`, 1)),
+    };
+  });
+
+  return {
+    stateDir: path(root.stateDir ?? join(process.env.XDG_STATE_HOME ?? "~/.local/state", "mcp-event-proxy"), "stateDir"),
+    servers, targets, subscriptions,
+  };
+}
+
+const COMMON = ["type", "maxRunsPerHour", "batchSeconds", "maxBatch", "timeoutMinutes", "maxAttempts"];
+
+function target(value: unknown, at: string): TargetConfig {
+  const t = obj(value, at);
+  const common: CommonTarget = {
+    maxRunsPerHour: num(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
+    batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0),
+    maxBatch: num(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
+    timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01),
+    maxAttempts: num(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
+  };
+  switch (t.type) {
+    case "claude":
+      known(t, [...COMMON, "prompt", "cwd", "command", "permissionMode", "allowedTools", "disallowedTools",
+        "model", "mcpConfig", "maxBudgetUsd", "keepSession"], at);
+      return {
+        ...common, type: "claude",
+        prompt: str(t.prompt, `${at}.prompt`),
+        cwd: path(t.cwd, `${at}.cwd`),
+        command: t.command === undefined ? "claude" : program(t.command, `${at}.command`),
+        permissionMode: permissionMode(t.permissionMode ?? "default", `${at}.permissionMode`),
+        allowedTools: list(t.allowedTools ?? [], `${at}.allowedTools`),
+        disallowedTools: list(t.disallowedTools ?? [], `${at}.disallowedTools`),
+        model: optional(t.model, (v) => str(v, `${at}.model`)),
+        mcpConfig: optional(t.mcpConfig, (v) => path(v, `${at}.mcpConfig`)),
+        maxBudgetUsd: optional(t.maxBudgetUsd, (v) => num(v, `${at}.maxBudgetUsd`, 0.01)),
+        keepSession: bool(t.keepSession ?? true, `${at}.keepSession`),
+      };
+    case "command":
+      known(t, [...COMMON, "command", "cwd"], at);
+      return { ...common, type: "command", command: argv(t.command, `${at}.command`), cwd: path(t.cwd ?? "~", `${at}.cwd`) };
+    case "webhook":
+      known(t, [...COMMON, "url", "secretEnv"], at);
+      return {
+        ...common, type: "webhook", url: httpUrl(t.url, `${at}.url`),
+        secretEnv: optional(t.secretEnv, (v) => str(v, `${at}.secretEnv`)),
+      };
+    default:
+      return fail(`${at}.type must be "claude", "command" or "webhook"`);
+  }
+}
+
+function fail(message: string): never { throw new ConfigError(message); }
+function optional<T>(v: unknown, parse: (v: unknown) => T): T | undefined { return v === undefined ? undefined : parse(v); }
+function obj(v: unknown, at: string): Obj {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) fail(`${at} must be an object`);
+  return v as Obj;
+}
+function known(o: Obj, keys: string[], at: string): void {
+  for (const key of Object.keys(o)) if (!keys.includes(key)) fail(`${at} has an unknown setting "${key}"`);
+}
+function str(v: unknown, at: string): string {
+  if (typeof v !== "string" || !v.trim()) fail(`${at} must be text`);
+  return v as string;
+}
+function num(v: unknown, at: string, min: number): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min) fail(`${at} must be a number of at least ${min}`);
+  return v as number;
+}
+function bool(v: unknown, at: string): boolean {
+  if (typeof v !== "boolean") fail(`${at} must be true or false`);
+  return v as boolean;
+}
+function list(v: unknown, at: string): string[] {
+  if (!Array.isArray(v)) fail(`${at} must be a list`);
+  return (v as unknown[]).map((x, i) => str(x, `${at}[${i}]`));
+}
+function argv(v: unknown, at: string): string[] {
+  const parts = list(v, at);
+  if (!parts.length) fail(`${at} must name a program`);
+  return [program(parts[0], `${at}[0]`), ...parts.slice(1)];
+}
+function program(v: unknown, at: string): string { const s = str(v, at); return s.startsWith("~/") ? path(s, at) : s; }
+function path(v: unknown, at: string): string {
+  const s = str(v, at);
+  const full = s === "~" ? homedir() : s.startsWith("~/") ? join(homedir(), s.slice(2)) : s;
+  if (!isAbsolute(full)) fail(`${at} must be a full path`);
+  return resolve(full);
+}
+function httpUrl(v: unknown, at: string): string {
+  const s = str(v, at);
+  let url: URL;
+  try { url = new URL(s); } catch { return fail(`${at} is not a URL`); }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) fail(`${at} must use https`);
+  if (url.username || url.password) fail(`${at} must not contain a password`);
+  return s;
+}
+function permissionMode(v: unknown, at: string): string {
+  const mode = str(v, at);
+  if (mode === "bypassPermissions") fail(`${at}: bypassPermissions is refused, because events carry text written by other people`);
+  if (!["default", "acceptEdits", "auto", "dontAsk", "plan"].includes(mode)) fail(`${at} "${mode}" is not a permission mode`);
+  return mode;
+}

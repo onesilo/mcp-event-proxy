@@ -1,0 +1,147 @@
+import type { EventOccurrence } from "./types.ts";
+
+export const PROTOCOL_VERSION = "2026-07-28";
+export const EVENTS_EXTENSION = "io.modelcontextprotocol/events";
+export const CLIENT_INFO = { name: "mcp-event-proxy", version: "0.0.1" };
+const REQUEST_TIMEOUT_MS = 60_000;
+
+/** Refusals that polling again will not fix. */
+const FINAL_CODES = new Set([-32601, -32602, -32023, -32024, -32026]);
+
+export class McpError extends Error {
+  readonly code: number;
+  /** Stop the subscription instead of trying again. */
+  readonly final: boolean;
+  readonly unauthorized: boolean;
+  constructor(message: string, opts: { code?: number; final?: boolean; unauthorized?: boolean } = {}) {
+    super(message);
+    this.code = opts.code ?? 0;
+    this.final = opts.final ?? false;
+    this.unauthorized = opts.unauthorized ?? false;
+  }
+}
+
+export interface EventType {
+  name: string;
+  description?: string;
+  delivery?: string[];
+  inputSchema?: unknown;
+}
+
+export interface PollResult {
+  events: EventOccurrence[];
+  cursor: string | null;
+  truncated: boolean;
+  hasMore: boolean;
+  nextPollMs: number;
+}
+
+export interface McpServer {
+  url: string;
+  /** Called for every request, so a rotated token is picked up. */
+  token(): Promise<string | undefined>;
+}
+
+export class McpClient {
+  private nextId = 1;
+  private readonly server: McpServer;
+  constructor(server: McpServer) { this.server = server; }
+
+  async supportsEvents(signal?: AbortSignal): Promise<boolean> {
+    const result = await this.call("server/discover", {}, undefined, signal);
+    const caps = result.capabilities as { extensions?: Record<string, unknown> } | undefined;
+    return caps?.extensions?.[EVENTS_EXTENSION] !== undefined;
+  }
+
+  async listEvents(signal?: AbortSignal): Promise<EventType[]> {
+    const all: EventType[] = [];
+    let cursor: unknown;
+    for (let page = 0; page < 50; page++) {
+      const result = await this.call("events/list", cursor ? { cursor } : {}, undefined, signal);
+      if (Array.isArray(result.events)) all.push(...(result.events as EventType[]));
+      cursor = result.nextCursor;
+      if (!cursor) break;
+    }
+    return all;
+  }
+
+  async poll(params: {
+    name: string; arguments: Record<string, unknown>; cursor: string | null; maxAgeMs?: number;
+  }, signal?: AbortSignal): Promise<PollResult> {
+    const r = await this.call("events/poll", { ...params }, params.name, signal);
+    if (!Array.isArray(r.events)) throw new McpError("events/poll answered without an events list");
+    const events = r.events as EventOccurrence[];
+    if (events.some((e) => typeof e?.eventId !== "string" || !e.eventId)) {
+      throw new McpError("events/poll returned an event without an eventId");
+    }
+    return {
+      events,
+      cursor: typeof r.cursor === "string" ? r.cursor : null,
+      truncated: r.truncated === true,
+      hasMore: r.hasMore === true,
+      nextPollMs: typeof r.nextPollMs === "number" && r.nextPollMs > 0 ? r.nextPollMs : 30_000,
+    };
+  }
+
+  private async call(
+    method: string, params: Record<string, unknown>, name?: string, signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const token = await this.server.token();
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const response = await fetch(this.server.url, {
+      method: "POST",
+      // A redirect could carry the token to another host.
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-protocol-version": PROTOCOL_VERSION,
+        "mcp-method": method,
+        ...(name ? { "mcp-name": name } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: this.nextId++, method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
+            "io.modelcontextprotocol/clientCapabilities": { extensions: { [EVENTS_EXTENSION]: {} } },
+          },
+        },
+      }),
+    });
+    const text = await response.text();
+    if (response.status === 401) throw new McpError("the server refused the token (401)", { unauthorized: true });
+    const message = parseBody(text, response.headers.get("content-type") ?? "");
+    if (message?.error) {
+      const code = Number(message.error.code) || 0;
+      throw new McpError(`${method}: ${message.error.message ?? "error"} (${code})`, { code, final: FINAL_CODES.has(code) });
+    }
+    if (!response.ok || !message?.result) throw new McpError(`${method}: unexpected answer (HTTP ${response.status})`);
+    return message.result;
+  }
+}
+
+interface RpcMessage {
+  id?: unknown;
+  result?: Record<string, unknown>;
+  error?: { code?: number; message?: string };
+}
+
+function parseBody(text: string, type: string): RpcMessage | undefined {
+  const bodies = type.includes("text/event-stream")
+    ? text.split(/\r?\n\r?\n/).map((block) =>
+        block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n"))
+    : [text];
+  for (const body of bodies) {
+    if (!body) continue;
+    try {
+      const message = JSON.parse(body) as RpcMessage;
+      if (message && (message.result || message.error)) return message;
+    } catch { /* not JSON: handled by the caller */ }
+  }
+  return undefined;
+}

@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import { type Config, defaultConfigPath, loadConfig } from "./config.ts";
+import { McpClient } from "./mcp.ts";
+import { Proxy } from "./proxy.ts";
+import { State, acquireLock } from "./state.ts";
+import { createTarget } from "./targets/index.ts";
+import { readToken } from "./token.ts";
+
+const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
+
+  mcp-event-proxy run              poll the servers and run the targets
+  mcp-event-proxy events <server>  list the events a server offers
+  mcp-event-proxy status           show subscriptions, waiting and failed events
+  mcp-event-proxy retry            queue the failed events again (stop "run" first)
+
+  --config <file>   default: ${defaultConfigPath()}
+`;
+
+async function main(): Promise<void> {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { config: { type: "string" }, help: { type: "boolean", short: "h" } },
+  });
+  const [command, argument] = positionals;
+  if (values.help || !command) { process.stdout.write(HELP); return; }
+  const config = loadConfig(values.config ?? defaultConfigPath());
+  const stateFile = join(config.stateDir, "state.json");
+
+  switch (command) {
+    case "run": {
+      const release = acquireLock(config.stateDir);
+      const stop = new AbortController();
+      for (const name of ["SIGINT", "SIGTERM"] as const) process.once(name, () => stop.abort());
+      try {
+        log("info", `watching ${config.subscriptions.length} subscription(s)`);
+        await new Proxy({
+          config, state: new State(stateFile), log,
+          client: (name) => client(config, name),
+          target: (_name, target) => createTarget(target),
+        }).run(stop.signal);
+      } finally { release(); }
+      return;
+    }
+    case "events": {
+      if (!argument || !Object.hasOwn(config.servers, argument)) throw new Error(`name a server: ${Object.keys(config.servers).join(", ")}`);
+      const mcp = client(config, argument);
+      if (!(await mcp.supportsEvents())) throw new Error(`${argument} does not offer MCP Events to this client`);
+      for (const event of await mcp.listEvents()) {
+        const poll = event.delivery?.includes("poll") ? "" : "  (cannot be polled, so not usable here)";
+        console.log(`${event.name}${poll}\n  ${event.description ?? ""}\n  arguments: ${JSON.stringify(event.inputSchema ?? {})}\n`);
+      }
+      return;
+    }
+    case "status": {
+      const data = new State(stateFile).snapshot();
+      for (const s of config.subscriptions) {
+        const known = data.subscriptions[s.id];
+        console.log(`${s.id} -> ${s.target}: ${known?.stopped ? `STOPPED (${known.stopped})` : known?.lastPollAt ? `last saved ${known.lastPollAt}` : "not polled yet"}`);
+      }
+      console.log(`waiting: ${data.queue.length}, failed: ${data.dead.length}`);
+      for (const e of data.dead) console.log(`  failed ${e.key} after ${e.attempts} tries: ${e.lastError}`);
+      return;
+    }
+    case "retry": {
+      const release = acquireLock(config.stateDir);
+      try { console.log(`queued again: ${new State(stateFile).retryDead()}`); } finally { release(); }
+      return;
+    }
+    default: throw new Error(`unknown command "${command}"\n\n${HELP}`);
+  }
+}
+
+function client(config: Config, name: string): McpClient {
+  const server = config.servers[name]!;
+  return new McpClient({ url: server.url, token: () => readToken(name, server) });
+}
+
+function log(level: string, message: string): void {
+  process.stderr.write(`${new Date().toISOString()} ${level} ${message.replace(/[\r\n]+/g, " ")}\n`);
+}
+
+main().catch((err: Error) => { process.stderr.write(`mcp-event-proxy: ${err.message}\n`); process.exitCode = 1; });

@@ -1,0 +1,18 @@
+{
+  "name": "mcp-event-proxy",
+  "version": "0.0.1",
+  "description": "Subscribe to MCP Events and run a local agent when one arrives. Works with Claude Code, any command, or a webhook.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "mcp-event-proxy": "dist/cli.js" },
+  "files": ["dist", "README.md", "LICENSE"],
+  "engines": { "node": ">=22.18" },
+  "repository": { "type": "git", "url": "git+https://github.com/onesilo/mcp-event-proxy.git" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test 'test/*.test.ts'",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": { "@types/node": "^22.18.0", "typescript": "^5.9.0" }
+}
