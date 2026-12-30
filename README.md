@@ -83,7 +83,7 @@ updates without a reinstall. Run `service install --config /absolute/path/to/con
 again after editing any config setting, changing command entry points or moving
 the installation: a running service does not reload config automatically.
 It does not copy your config or credentials into the plist, but it does record
-your `PATH` at install, so your agent finds the programs you do.
+your `PATH` and `XDG_STATE_HOME` at install, so your agent finds the programs and the sign-in you do.
 When you sign in to a server again, the service restarts by itself.
 Launchd does not inherit your shell's environment. For an unattended login,
 use a sign-in (`"auth": "oauth"`), or a token command that works at login; environment-only tokens, variables named in

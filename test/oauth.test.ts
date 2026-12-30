@@ -431,3 +431,18 @@ test("a sign-in that changes while headers asks the server is not handed out", a
   change = { accessToken: "renewed" }; assert.equal(await oauth.checkedToken(), "renewed");
   await edit(dir, { accessToken: "access-1" }); change = { signIn: "other" }; await assert.rejects(oauth.checkedToken(), SignInChangedError);
 });
+
+test("stopping ends the wait for a sign-in, but not a refresh that was sent", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { refreshAt: 1 });
+  const release = tryLock(join(dir, "auth"), "s.lock")!; const began = performance.now();
+  await assert.rejects(oauth.token(undefined, undefined, AbortSignal.timeout(50))); assert.ok(performance.now() - began < 5000); assert.equal(s.refreshes, 0); release();
+  s.slowMs = 300; const stop = new AbortController(); const token = oauth.token(undefined, undefined, stop.signal);
+  await until(() => s.refreshes === 1, "refresh asked"); stop.abort(); assert.equal(await token, "access-2"); assert.equal(await oauth.token(), "access-2");
+});
+
+test("without a refresh token, a token is used until the server refuses it", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { refreshToken: undefined, refreshAt: 1 });
+  assert.equal(await oauth.token(), "access-1"); await assert.rejects(oauth.token("access-1"), /has ended/);
+});

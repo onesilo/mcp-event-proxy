@@ -139,7 +139,7 @@ async function main(): Promise<void> {
 
 function client(config: Config, name: string, signIn?: string | null): McpClient {
   const server = config.servers[name]!;
-  return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected, signIn) });
+  return new McpClient({ url: server.url, token: (rejected, signal) => readToken(name, server, config.stateDir, { rejected, signIn, signal }) });
 }
 
 function log(level: string, message: string): void {

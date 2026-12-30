@@ -29,10 +29,11 @@ export class ClaudeTarget implements Target {
     let output: ClaudeOutput | undefined;
     try { output = JSON.parse(run.stdout) as ClaudeOutput; } catch { /* reported below */ }
     // Anything but the full success answer means the events are tried again.
-    if (run.code === 0 && output?.type === "result" && output.subtype === "success" && output.is_error === false && output.session_id) {
+    if (run.code === 0 && output?.type === "result" && output.subtype === "success" && output.is_error === false
+      && typeof output.session_id === "string" && output.session_id) {
       return { result: { sessionId: c.keepSession ? output.session_id : undefined, summary: output.result } };
     }
-    const detail = output?.result || output?.subtype || (run.stderr.trim() || run.stdout.trim());
+    const detail = String(output?.result || output?.subtype || run.stderr.trim() || run.stdout.trim());
     return {
       error: `claude stopped with code ${run.code}: ${detail.slice(-400) || "no output"}`,
       noSession: !output && run.stdout.trim() === "" && run.stderr.trim() === `No conversation found with session ID: ${resume}`,

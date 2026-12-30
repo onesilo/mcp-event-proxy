@@ -12,7 +12,8 @@ import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-a
 import { fakeServer, tempDir, until } from "./helpers.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { acquireLock } from "../src/lock.ts";
+import { acquireLock, tryLock } from "../src/lock.ts";
+import { readToken } from "../src/token.ts";
 import { StillRunningError } from "../src/targets/process.ts";
 import { serviceFailure } from "../src/service-run.ts";
 import { parseConfig, routes } from "../src/config.ts";
@@ -481,4 +482,41 @@ test("the real service uses the OAuth sign-in, and starts over when it changes",
   assert.ok(seen.every((token) => token === "Bearer token-one"));
   const log = readFileSync(p.log, "utf8");
   assert.match(log, /service-stopped/); assert.doesNotMatch(log, /service-failed|token-/);
+});
+
+test("only launchctl's own answer for a missing job counts as missing", { skip: process.platform !== "darwin" }, () => {
+  const e = serviceEnvironment(); // only looks up names that do not exist
+  assert.deepEqual(e.launchctl(["print", "system/com.example.none-such"]), { ok: false, stdout: "", uncertain: false });
+  assert.equal(e.launchctl(["print", "gui/99999/com.example.none-such"]).uncertain, true);
+});
+
+test("one install or uninstall at a time, and a manifest that is a pipe is refused at once", (t) => {
+  const f = fixture(t); if (!f) return; const p = paths(f.home); mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+  const release = tryLock(p.dir, "manage.lock")!;
+  assert.throws(() => installService(f.file, f.e), /Another service/); assert.throws(() => uninstallService(f.e), /Another service/);
+  release(); assert.equal(f.calls.some((c) => c[0] === "bootstrap"), false); assert.equal(installService(f.file, f.e).changed, true);
+  rmSync(p.manifest); execFileSync("mkfifo", ["-m", "600", p.manifest]);
+  // In another process, because a blocked open would hang the tests too.
+  const read = `import("${new URL("../src/service.ts", import.meta.url).href}").then((s) => s.readManifest({ home: ${JSON.stringify(f.home)}, uid: ${f.e.uid}, platform: "darwin" }))`;
+  assert.throws(() => execFileSync(process.execPath, ["-e", read], { timeout: 5000, stdio: "pipe" }), (err: any) => err.status === 1 && /private and owned/.test(String(err.stderr)));
+});
+
+test("the service looks for programs, state and token files where the shell did", async (t) => {
+  const f = fixture(t); if (!f) return; const { e, home, file, config } = f;
+  writeFileSync(join(home, "token.txt"), "from-a-file", { mode: 0o600 });
+  config.servers.s.tokenCommand = ["/bin/cat", "token.txt"]; f.writeConfig();
+  e.path = `/first/bin:${e.path}`; e.stateHome = "/some/state"; installService(file, e);
+  const spec = readFileSync(paths(home).plist, "utf8"); const path = /<key>PATH<\/key><string>([^<]*)/.exec(spec)![1]!.split(":");
+  assert.equal(path[0], "/first/bin"); assert.ok(path.indexOf("/bin") > 1, "the folder of a pinned program comes after the person's own");
+  assert.ok(spec.includes("<key>XDG_STATE_HOME</key><string>/some/state</string>")); assert.ok(spec.includes(`<key>MCP_EVENT_PROXY_CONFIG</key><string>${file}</string>`));
+  const configured = configuredService(readManifest(e), { ...e, cwd: "/" }).config;
+  assert.equal(await readToken("s", configured.servers.s!, configured.stateDir), "from-a-file");
+});
+
+test("a failing service whose folder cannot be used gives one notice, not one per restart", (t) => {
+  const dir = tempDir(t); const spareDir = tempDir(t); chmodSync(dir, 0o777); chmodSync(spareDir, 0o700); const uid = process.getuid?.() ?? 1; const notices: string[] = [];
+  const start = (spare?: ServiceLog) => reporter(new ServiceLog(join(dir, "service.log"), uid), (kind) => notices.push(kind), spare)({ kind: "service-failed" });
+  start(); assert.deepEqual(notices, []);
+  for (let i = 0; i < 3; i++) start(new ServiceLog(join(spareDir, "service.log"), uid));
+  assert.deepEqual(notices, ["service-failed"]);
 });

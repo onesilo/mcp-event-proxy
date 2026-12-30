@@ -74,10 +74,12 @@ export class OAuth {
     }
   }
 
-  /** A token that works now. `rejected` is one the server just refused, `signIn` the one it must come from. */
-  async token(rejected?: string, signIn?: string | null): Promise<string> {
+  /** A token that works now. `rejected` is one the server just refused, `signIn` the one it must come from.
+   * `signal` ends the waiting, but never a refresh that was sent: its answer must be saved. */
+  async token(rejected?: string, signIn?: string | null, signal?: AbortSignal): Promise<string> {
+    // Without a refresh token, the one we have is good until the server refuses it.
     const usable = (c: Credentials) => c.accessToken !== rejected
-      && (c.refreshAt === undefined || c.refreshAt > Date.now());
+      && (!c.refreshToken || c.refreshAt === undefined || c.refreshAt > Date.now());
     const saved = this.load();
     this.expect(saved, signIn);
     if (saved && usable(saved)) return saved.accessToken;
@@ -101,7 +103,7 @@ export class OAuth {
       }
       this.save({ ...now, ...answer, refreshToken: answer.refreshToken ?? now.refreshToken, clientRefused: undefined });
       return answer.accessToken;
-    });
+    }, signal);
   }
 
   /**
@@ -224,11 +226,12 @@ export class OAuth {
 
   private save(credentials: Credentials): void { saveJson(this.file, credentials); }
 
-  private async locked<T>(work: () => Promise<T>): Promise<T> {
+  private async locked<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     privateDir(this.stateDir);
     privateDir(this.dir);
     const end = performance.now() + limits.lockMs;
     for (;;) {
+      signal?.throwIfAborted();
       const release = tryLock(this.dir, `${encodeURIComponent(this.name)}.lock`);
       if (release) { try { return await work(); } finally { release(); } }
       if (performance.now() > end) throw new McpError(`${this.name}: another process is holding the sign-in`);

@@ -16,6 +16,8 @@ export interface ServerConfig {
   authOrigins?: string[];
   /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
   tokenCommandEnv?: string[];
+  /** Not a setting: where the background service runs `tokenCommand`, the folder it was installed from. */
+  tokenCommandCwd?: string;
 }
 
 export interface SubscriptionConfig {

@@ -4,7 +4,7 @@ import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync
 import { join } from "node:path";
 import { test } from "node:test";
 import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig, type ServerConfig } from "../src/config.ts";
-import { McpClient } from "../src/mcp.ts";
+import { McpClient, McpError } from "../src/mcp.ts";
 import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
 import { Proxy } from "../src/proxy.ts";
@@ -481,4 +481,32 @@ test("a token command that cannot be stopped ends the proxy and is not started a
   const run = new Proxy({ config, state: new State(join(config.stateDir, "state.json")), log() {}, retryBaseMs: 1, target: () => ({ run: async () => ({}) }),
     client: () => new McpClient({ url: "https://x.test/mcp", token: () => readToken("s", config.servers.s!, config.stateDir) }) }).run(signal);
   await assert.rejects(run, StillRunningError); assert.equal(readFileSync(ran, "utf8"), "x");
+});
+
+test("an error that names no request does not end a subscription", async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  for (const own of [false, true]) {
+    globalThis.fetch = async (_url, init) => Response.json({ jsonrpc: "2.0", id: own ? JSON.parse(String(init!.body)).id : null, error: { code: -32601, message: "no" } });
+    await assert.rejects(new McpClient({ url: "https://x.test/mcp", token: async () => undefined }).poll({ name: "n", arguments: {}, cursor: null }), (e: any) => e instanceof McpError && e.final === own);
+  }
+});
+
+test("a poll without news copies and saves nothing", (t) => {
+  const file = join(tempDir(t), "state.json"); const state = new State(file); const route = { target: "c", source: "s", destination: "d" };
+  state.subscription("a", "s"); state.recordPoll("a", route, { events: [{ eventId: "e", name: "n" }], cursor: "c", truncated: false });
+  const before = state.snapshot(); const text = readFileSync(file, "utf8");
+  assert.equal(state.recordPoll("a", route, { events: [], cursor: "c", truncated: false }), 0);
+  assert.equal(state.snapshot(), before); assert.equal(readFileSync(file, "utf8"), text);
+  state.stop("a", "x"); state.recordPoll("a", route, { events: [], cursor: "c", truncated: false }); assert.equal(state.snapshot().subscriptions.a!.stopped, undefined);
+});
+
+test("a Claude answer needs a session id that is text", async (t) => {
+  const dir = tempDir(t); const command = join(dir, "claude");
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: "https://x.test/mcp" } }, targets: { c: { type: "claude", prompt: "p", cwd: dir, command } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const run = (id: unknown) => {
+    writeFileSync(command, `#!/bin/sh\ncat >/dev/null\necho '${JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: id })}'\n`, { mode: 0o700 });
+    return createTarget(config.targets.c!).run([], { target: "c", signal: new AbortController().signal } as any);
+  };
+  for (const bad of [true, {}, "", null]) await assert.rejects(run(bad), /claude stopped/);
+  assert.equal((await run("abc")).sessionId, "abc");
 });

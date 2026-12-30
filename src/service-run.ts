@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpClient } from "./mcp.ts";
 import { Proxy } from "./proxy.ts";
@@ -22,7 +23,7 @@ export function serviceFailure(error: unknown): Diagnostic {
 export async function runService(): Promise<void> {
   const e = serviceEnvironment();
   const p = paths(e.home);
-  const report = reporter(new ServiceLog(p.log, e.uid), notifyDesktop);
+  const report = reporter(new ServiceLog(p.log, e.uid), notifyDesktop, new ServiceLog(join(tmpdir(), "mcp-event-proxy", "service.log"), e.uid));
   let service, release: () => void;
   try {
     service = configuredService(readManifest(e), e);
@@ -46,7 +47,7 @@ export async function runService(): Promise<void> {
       signIn: (name) => signInOf(name, config.servers[name]!, config.stateDir),
       client(name, began) {
         const server = config.servers[name]!;
-        return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected, began) });
+        return new McpClient({ url: server.url, token: (rejected, signal) => readToken(name, server, config.stateDir, { rejected, signIn: began, signal }) });
       },
       target: (_name, target) => createTarget(target),
       log() { /* Never persist the normal CLI's potentially content-bearing strings. */ },

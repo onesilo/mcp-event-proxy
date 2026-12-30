@@ -74,6 +74,13 @@ export class State {
     events: EventOccurrence[]; cursor: string | null; truncated: boolean;
   }): number {
     const queuedAt = new Date().toISOString();
+    const known = this.data.subscriptions[id];
+    if (known && !poll.events.length && !poll.truncated && poll.cursor === known.cursor && known.stopped === undefined) {
+      // Nothing to save. Most polls are like this, so do not copy everything for them.
+      this.usable();
+      known.lastPollAt = queuedAt;
+      return 0;
+    }
     let added = 0;
     this.mutate((d) => {
       const sub = d.subscriptions[id];
@@ -98,8 +105,7 @@ export class State {
       sub.cursor = poll.cursor;
       sub.lastPollAt = queuedAt;
       delete sub.stopped;
-    }, poll.events.length > 0 || poll.truncated || poll.cursor !== this.data.subscriptions[id]?.cursor
-      || this.data.subscriptions[id]?.stopped !== undefined);
+    });
     return added;
   }
 
@@ -191,16 +197,18 @@ export class State {
 
   snapshot(): Readonly<Data> { return this.data; }
 
-  private mutate(change: (d: Data) => void, persist = true): void {
+  private usable(): void {
     if (this.broken) throw new StorageError("the state could not be saved earlier");
+  }
+
+  private mutate(change: (d: Data) => void): void {
+    this.usable();
     const next = structuredClone(this.data);
     change(next);
-    if (persist) {
-      try { saveJson(this.file, next); }
-      catch (err) {
-        this.broken = true;
-        throw new StorageError(`the state could not be saved: ${(err as Error).message}`);
-      }
+    try { saveJson(this.file, next); }
+    catch (err) {
+      this.broken = true;
+      throw new StorageError(`the state could not be saved: ${(err as Error).message}`);
     }
     this.data = next;
   }

@@ -7,11 +7,13 @@ import {
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
+import { tryLock } from "./lock.ts";
 import { parseConfig, routes } from "./config.ts";
 import type { Route } from "./types.ts";
 
 export const SERVICE_LABEL = "com.onesilo.mcp-event-proxy";
 const LAUNCHCTL = "/bin/launchctl";
+const NO_SUCH_JOB = 113;
 const EXIT_TIMEOUT_SECONDS = 60;
 export function launchctlTimeout(args: string[]): number {
   // launchd gives service-run time to stop children and release the state lock.
@@ -36,6 +38,8 @@ export interface Manifest {
   pins: Pin[];
   /** Where the agent looks for programs: launchd itself would give it almost nothing. */
   path: string[];
+  /** What the shell said about where state is kept, so that the service and its agents look there too. */
+  stateHome?: string;
 }
 
 export interface ServiceEnvironment {
@@ -45,6 +49,8 @@ export interface ServiceEnvironment {
   node: string;
   cli: string;
   path: string;
+  /** XDG_STATE_HOME, which launchd does not pass on. */
+  stateHome?: string;
   cwd: string;
   launchctl(args: string[]): { ok: boolean; stdout: string; uncertain?: boolean };
   wait?(ms: number): void;
@@ -54,7 +60,7 @@ export interface ServiceEnvironment {
 export function serviceEnvironment(): ServiceEnvironment {
   return {
     home: homedir(), uid: process.getuid?.() ?? -1, platform: process.platform,
-    node: process.execPath, cli: process.argv[1] ?? "", path: process.env.PATH ?? "", cwd: process.cwd(),
+    node: process.execPath, cli: process.argv[1] ?? "", path: process.env.PATH ?? "", stateHome: process.env.XDG_STATE_HOME, cwd: process.cwd(),
     localDirectory(dir) {
       // df -l reports only local mounts. A header without a filesystem row,
       // an error, or uncertainty all refuse the SQLite state lock.
@@ -77,8 +83,9 @@ export function serviceEnvironment(): ServiceEnvironment {
         });
         return { ok: true, stdout: stdout ?? "" };
       } catch (error) {
-        // A timeout/spawn failure says nothing about whether the job is loaded.
-        const uncertain = typeof (error as { status?: number }).status !== "number";
+        // Only this status means that there is no such job. Any other failure,
+        // like a timeout, says nothing about whether it is loaded.
+        const uncertain = (error as { status?: number }).status !== NO_SUCH_JOB;
         return { ok: false, stdout: "", uncertain };
       }
     },
@@ -153,7 +160,7 @@ function writePrivate(file: string, body: string, uid: number): void {
 }
 
 function readPrivate(file: string, uid: number): string {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.uid !== uid || (st.mode & 0o077) !== 0) {
@@ -231,6 +238,7 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
     version: 1, configPath, configStamp: `${st.ino}:${st.size}:${st.mtimeMs}`, stateDir: config.stateDir,
     node: nodeProgram(e), cli, pins: pinCommands(config, e),
     path: e.path.split(delimiter).filter(isAbsolute),
+    ...(e.stateHome === undefined ? {} : { stateHome: e.stateHome }),
   };
 }
 
@@ -253,21 +261,24 @@ export function configuredService(manifest: Manifest, e: ServiceEnvironment): { 
   }
   const expected = new Map<string, Pin>();
   for (const pin of manifest.pins) expected.set(JSON.stringify([pin.kind, pin.name]), pin);
-  function use(kind: Pin["kind"], name: string, configured: string, cwd?: string): string {
+  function use(kind: Pin["kind"], name: string, configured: string, cwd?: string): Pin {
     const key = JSON.stringify([kind, name]);
     const pin = expected.get(key);
     if (!pin || pin.configured !== configured || (cwd !== undefined && pin.cwd !== cwd) || !isAbsolute(pin.executable) || executable(pin.executable) !== pin.executable) {
       throw new Error("Configured program changed. Reinstall the service.");
     }
     expected.delete(key);
-    return pin.executable;
+    return pin;
   }
   for (const [name, target] of Object.entries(config.targets)) {
-    if (target.type === "claude") target.command = use("target", name, target.command, target.cwd);
-    if (target.type === "command") target.command[0] = use("target", name, target.command[0]!, target.cwd);
+    if (target.type === "claude") target.command = use("target", name, target.command, target.cwd).executable;
+    if (target.type === "command") target.command[0] = use("target", name, target.command[0]!, target.cwd).executable;
   }
   for (const [name, server] of Object.entries(config.servers)) {
-    if (server.tokenCommand) server.tokenCommand[0] = use("token", name, server.tokenCommand[0]!);
+    if (!server.tokenCommand) continue;
+    const pin = use("token", name, server.tokenCommand[0]!);
+    server.tokenCommand[0] = pin.executable;
+    server.tokenCommandCwd = pin.cwd;
   }
   if (expected.size) throw new Error("Configured programs changed. Reinstall the service.");
   return { config, written };
@@ -281,7 +292,10 @@ function xml(text: string): string {
 
 export function plist(manifest: Manifest): string {
   const args = [manifest.node, manifest.cli, "service-run"].map((s) => `    <string>${xml(s)}</string>`).join("\n");
-  const path = [...new Set([dirname(manifest.node), ...manifest.pins.map((p) => dirname(p.executable)), ...manifest.path, "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
+  // The person's own order comes first, so an agent finds the same programs as in the shell.
+  const path = [...new Set([...manifest.path, dirname(manifest.node), ...manifest.pins.map((p) => dirname(p.executable)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
+  const env = { PATH: path, MCP_EVENT_PROXY_CONFIG: manifest.configPath, ...(manifest.stateHome === undefined ? {} : { XDG_STATE_HOME: manifest.stateHome }) };
+  const variables = Object.entries(env).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -292,7 +306,7 @@ export function plist(manifest: Manifest): string {
 ${args}
   </array>
   <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>${xml(path)}</string></dict>
+  <dict>${variables}</dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
@@ -342,8 +356,21 @@ function bootout(e: ServiceEnvironment): void {
   throw new Error("The service is still loaded. Retry after it stops; no installation files were removed.");
 }
 
-export function installService(configFile: string, e = serviceEnvironment()): { changed: boolean; environmentWarning: boolean } {
+/** One install or uninstall at a time: each looks at the job first and changes files after. */
+function managing<T>(e: ServiceEnvironment, work: () => T): T {
   checkGui(e);
+  const { dir } = paths(e.home);
+  ensureDirectory(dir, e.uid);
+  const release = tryLock(dir, "manage.lock");
+  if (!release) throw new Error("Another service install or uninstall is running.");
+  try { return work(); } finally { release(); }
+}
+
+export function installService(configFile: string, e = serviceEnvironment()): { changed: boolean; environmentWarning: boolean } {
+  return managing(e, () => install(configFile, e));
+}
+
+function install(configFile: string, e: ServiceEnvironment): { changed: boolean; environmentWarning: boolean } {
   const manifest = createManifest(configFile, e);
   const { config } = configuredService(manifest, e);
   const environmentWarning = Object.values(config.servers).some((s) => !!s.tokenEnv || !!s.tokenCommandEnv?.length)
@@ -374,7 +401,10 @@ export function installService(configFile: string, e = serviceEnvironment()): { 
 }
 
 export function uninstallService(e = serviceEnvironment()): boolean {
-  checkGui(e);
+  return managing(e, () => uninstall(e));
+}
+
+function uninstall(e: ServiceEnvironment): boolean {
   const p = paths(e.home);
   if (!optionalStat(p.manifest)) {
     if (optionalStat(p.plist) || loadedJob(e).ok) {
@@ -422,7 +452,8 @@ export function notificationArguments(kind: NotificationKind): string[] {
 
 export function notifyDesktop(kind: NotificationKind): void {
   try {
-    const child = spawn("/usr/bin/osascript", notificationArguments(kind), { stdio: "ignore", shell: false });
+    // In its own group, because launchd ends ours as soon as the service exits.
+    const child = spawn("/usr/bin/osascript", notificationArguments(kind), { stdio: "ignore", shell: false, detached: true });
     child.on("error", () => { /* Notification Center is best-effort. */ });
     child.unref();
   } catch { /* A notification never changes event processing. */ }

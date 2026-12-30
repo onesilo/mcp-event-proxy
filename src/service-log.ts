@@ -84,7 +84,8 @@ export class ServiceLog {
   }
 }
 
-export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => void) {
+/** `spare` remembers the last notice when the service's own folder cannot be used. */
+export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => void, spare?: ServiceLog) {
   const lastNotice = new Map<NotificationKind, number>();
   return (event: Diagnostic): void => {
     try { log.write(event); } catch { /* Do not fail polling or agents over diagnostics. */ }
@@ -92,10 +93,12 @@ export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => vo
     if (kind === "dead-events" || kind === "subscription-stopped" || kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
       if (kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
         const now = Date.now();
+        if (now - (lastNotice.get(kind) ?? -Infinity) < REPEAT_MS) return;
         try { if (!log.shouldNotify(kind, now)) return; }
         catch {
-          // If persistence is unavailable, still notify but throttle within this process.
-          if (now - (lastNotice.get(kind) ?? -Infinity) < REPEAT_MS) return;
+          // launchd starts a failing service every 30 seconds. If nothing can
+          // remember the last notice, say nothing rather than that often.
+          try { if (!spare?.shouldNotify(kind, now)) return; } catch { return; }
         }
         lastNotice.set(kind, now);
       }
