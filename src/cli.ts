@@ -5,14 +5,18 @@ import { type Config, defaultConfigPath, loadConfig, routes } from "./config.ts"
 import { acquireLock } from "./lock.ts";
 import { McpClient } from "./mcp.ts";
 import { Proxy } from "./proxy.ts";
+import { OAuth, openBrowser } from "./oauth.ts";
 import { State } from "./state.ts";
 import { createTarget } from "./targets/index.ts";
-import { readToken } from "./token.ts";
+import { readToken, signInOf, signInOfRun } from "./token.ts";
 
 const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 
   mcp-event-proxy run              poll the servers and run the targets
   mcp-event-proxy events <server>  list the events a server offers
+  mcp-event-proxy login <server>   sign in with the browser
+  mcp-event-proxy logout <server>  end that sign-in
+  mcp-event-proxy headers <server> print the sign-in as JSON headers, for the agent's own MCP config
   mcp-event-proxy status           show subscriptions, waiting and failed events
   mcp-event-proxy retry            queue the failed events again (stop "run" first)
                                    --adopt includes those from before a settings change
@@ -30,6 +34,17 @@ async function main(): Promise<void> {
   const config = loadConfig(values.config ?? defaultConfigPath());
   const stateFile = join(config.stateDir, "state.json");
 
+  const signIn = (name: string) => signInOf(name, config.servers[name]!, config.stateDir);
+  const server = (): string => {
+    if (!argument || !Object.hasOwn(config.servers, argument)) throw new Error(`name a server: ${Object.keys(config.servers).join(", ")}`);
+    return argument;
+  };
+  const oauth = (): OAuth => {
+    const name = server();
+    if (config.servers[name]!.auth !== "oauth") throw new Error(`servers.${name} needs "auth": "oauth" for this`);
+    return new OAuth(name, config.servers[name]!.url, config.stateDir, config.servers[name]!.authOrigins);
+  };
+
   switch (command) {
     case "run": {
       const release = acquireLock(config.stateDir);
@@ -38,21 +53,43 @@ async function main(): Promise<void> {
       try {
         log("info", `watching ${config.subscriptions.length} subscription(s)`);
         await new Proxy({
-          config, state: new State(stateFile), log,
-          client: (name) => client(config, name),
+          config, state: new State(stateFile), log, signIn,
+          client: (name, began) => client(config, name, began),
           target: (_name, target) => createTarget(target),
         }).run(stop.signal);
       } finally { release(); }
       return;
     }
     case "events": {
-      if (!argument || !Object.hasOwn(config.servers, argument)) throw new Error(`name a server: ${Object.keys(config.servers).join(", ")}`);
-      const mcp = client(config, argument);
+      const mcp = client(config, server());
       if (!(await mcp.supportsEvents())) throw new Error(`${argument} does not offer MCP Events to this client`);
       for (const event of await mcp.listEvents()) {
         const poll = event.delivery?.includes("poll") ? "" : "  (cannot be polled, so not usable here)";
         console.log(`${event.name}${poll}\n  ${event.description ?? ""}\n  arguments: ${JSON.stringify(event.inputSchema ?? {})}\n`);
       }
+      return;
+    }
+    case "login": {
+      await oauth().login((url) => {
+        console.log(`Opening your browser to sign in. If it does not open, go to:\n\n${url}\n`);
+        openBrowser(url);
+      });
+      console.log('Signed in. Events from an earlier sign-in are set aside; "retry --adopt" queues them again.');
+      return;
+    }
+    case "logout": {
+      const told = await oauth().logout();
+      console.log(told ? "Signed out." : "Signed out here. The server could not be told, so also remove this app in your account there.");
+      return;
+    }
+    case "headers": {
+      // Only a sign-in: another way to get a token must not replace the one a run began with.
+      const auth = oauth();
+      // Claude Code stops waiting after 10 seconds. A refresh token works once,
+      // so finish and save the new one anyway: the next try finds it.
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
+      const token = await auth.checkedToken(signInOfRun(server()));
+      process.stdout.write(`${JSON.stringify({ Authorization: `Bearer ${token}` })}\n`);
       return;
     }
     case "status": {
@@ -68,7 +105,7 @@ async function main(): Promise<void> {
     case "retry": {
       const release = acquireLock(config.stateDir);
       try {
-        const { queued, kept } = new State(stateFile).retryDead(routes(config), values.adopt);
+        const { queued, kept } = new State(stateFile).retryDead(routes(config, signIn), values.adopt);
         console.log(`queued again: ${queued}${kept ? `, kept aside because the settings changed: ${kept}` : ""}`);
       } finally { release(); }
       return;
@@ -77,9 +114,9 @@ async function main(): Promise<void> {
   }
 }
 
-function client(config: Config, name: string): McpClient {
+function client(config: Config, name: string, signIn?: string | null): McpClient {
   const server = config.servers[name]!;
-  return new McpClient({ url: server.url, token: () => readToken(name, server) });
+  return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected, signIn) });
 }
 
 function log(level: string, message: string): void {

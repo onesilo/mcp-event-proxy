@@ -13,16 +13,23 @@ const held = new Set<DatabaseSync>();
  * to judge and no moment when two processes both think they took it over.
  */
 export function acquireLock(dir: string): () => void {
+  const release = tryLock(dir, "lock.db");
+  if (!release) throw new Error("already running for this state directory");
+  return release;
+}
+
+/** Returns undefined when someone else holds it. */
+export function tryLock(dir: string, name: string): (() => void) | undefined {
   // What is in here decides which processes are stopped, so nobody else may write to it.
   privateDir(dir);
-  const file = join(dir, "lock.db");
+  const file = join(dir, name);
   privateLockFile(file);
   const db = new DatabaseSync(file);
   try {
     db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
   } catch (err) {
     db.close();
-    if (/locked|busy/i.test((err as Error).message)) throw new Error("already running for this state directory");
+    if (/locked|busy/i.test((err as Error).message)) return undefined;
     throw err;
   }
   held.add(db);

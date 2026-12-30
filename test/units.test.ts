@@ -464,9 +464,9 @@ test("a token command that ignores its time limit is stopped", async (t) => {
   limits.termMs = 200; tokenLimits.commandMs = 800; t.after(() => { limits.termMs = 10_000; tokenLimits.commandMs = 30_000; });
   const dir = tempDir(t); const pid = join(dir, "pid");
   const server = (code: string) => ({ url: "https://x.test/mcp", tokenCommand: [script(dir, "tok", code)] }) as ServerConfig;
-  assert.equal(await readToken("s", server('console.log("abc")')), "abc");
-  await assert.rejects(readToken("s", server('console.log("abc");process.exitCode=1')), /did not print a token/);
-  await assert.rejects(readToken("s", server(`process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pid)},String(process.pid));setInterval(()=>{},1000)`)), /did not print a token/);
+  assert.equal(await readToken("s", server('console.log("abc")'), dir), "abc");
+  await assert.rejects(readToken("s", server('console.log("abc");process.exitCode=1'), dir), /did not print a token/);
+  await assert.rejects(readToken("s", server(`process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pid)},String(process.pid));setInterval(()=>{},1000)`), dir), /did not print a token/);
   assert.equal(alive(Number(readFileSync(pid, "utf8"))), false);
 });
 
@@ -479,6 +479,6 @@ test("a token command that cannot be stopped ends the proxy and is not started a
   acquireLock(config.stateDir)();
   process.kill = ((p: number, s?: string | number) => { if (s === 0) return kill(p, 0); group = -p; return true; }) as typeof process.kill;
   const run = new Proxy({ config, state: new State(join(config.stateDir, "state.json")), log() {}, retryBaseMs: 1, target: () => ({ run: async () => ({}) }),
-    client: () => new McpClient({ url: "https://x.test/mcp", token: () => readToken("s", config.servers.s!) }) }).run(signal);
+    client: () => new McpClient({ url: "https://x.test/mcp", token: () => readToken("s", config.servers.s!, config.stateDir) }) }).run(signal);
   await assert.rejects(run, StillRunningError); assert.equal(readFileSync(ran, "utf8"), "x");
 });

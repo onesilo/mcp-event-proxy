@@ -15,15 +15,31 @@ export function saveJson(file: string, data: unknown): void {
     } finally { closeSync(fd); }
     renameSync(tmp, file);
   } catch (err) { rmSync(tmp, { force: true }); throw err; }
-  // The rename itself must reach the disk too.
-  const dir = openSync(dirname(file), "r");
-  try { fsyncSync(dir); } finally { closeSync(dir); }
+  syncDir(dirname(file));
+}
+
+/** Remove a file so that it does not come back after a power cut. */
+export function removeFile(file: string): void {
+  rmSync(file, { force: true });
+  syncDir(dirname(file));
+}
+
+/** A rename or removal is a change to the directory, which must reach the disk too. */
+function syncDir(dir: string): void {
+  const fd = openSync(dir, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 /** Make a directory for secrets, and refuse one that others can use. */
 export function privateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
+  checkPrivateDir(dir);
+}
+
+/** The same check for a directory we only read from. A missing one is fine: there is nothing in it. */
+export function checkPrivateDir(dir: string): void {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) return;
   if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
     throw new Error(`${dir} must be a directory that is yours alone (chmod 700)`);
   }

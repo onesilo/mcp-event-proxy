@@ -2,19 +2,26 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
+import { SignInChangedError } from "./oauth.ts";
 import { type State, StorageError } from "./state.ts";
 import { StillRunningError, stopLeftover } from "./targets/process.ts";
+import { withSignIns } from "./token.ts";
 import type { Route, Target } from "./types.ts";
 
 export interface ProxyOptions {
   config: Config;
   state: State;
-  client(server: string): McpClient;
+  /** `signIn` is the OAuth sign-in this start began with, null for none. Its tokens must come from that one. */
+  client(server: string, signIn?: string | null): McpClient;
   target(name: string, config: TargetConfig): Target;
   log(level: "info" | "warn" | "error", message: string): void;
+  /** The OAuth sign-in a server has now, if it uses one. */
+  signIn?(server: string): string | undefined;
   /** Tests shorten the waits. */
   minPollMs?: number;
   retryBaseMs?: number;
+  signInCheckMs?: number;
+  finishMs?: number;
   now?(): number;
 }
 
@@ -25,7 +32,23 @@ export class Proxy {
   private readonly o: ProxyOptions;
   private readonly wakes = new Map<string, () => void>();
   private readonly routes: Map<string, Route>;
-  constructor(options: ProxyOptions) { this.o = options; this.routes = routes(options.config); }
+  private readonly signIns = new Map<string, string | undefined>();
+  constructor(options: ProxyOptions) {
+    this.o = options;
+    for (const name of Object.keys(options.config.servers)) this.signIns.set(name, options.signIn?.(name));
+    this.routes = routes(options.config, (name) => this.signIns.get(name));
+  }
+
+  /** The sign-in of each OAuth server when this proxy started. */
+  private began(): Map<string, string | null> {
+    return new Map([...this.signIns].filter(([name]) => this.o.config.servers[name]!.auth === "oauth").map(([name, id]) => [name, id ?? null]));
+  }
+
+  private checkSignIn(server: string): void {
+    if (this.o.signIn && this.o.signIn(server) !== this.signIns.get(server)) {
+      throw new SignInChangedError(`the sign-in for ${server} changed; start again to use it`);
+    }
+  }
 
   /**
    * Runs until `signal` aborts. Events in progress then stay queued. If one
@@ -35,6 +58,10 @@ export class Proxy {
   async run(outer: AbortSignal): Promise<void> {
     const failed = new AbortController();
     const signal = AbortSignal.any([outer, failed.signal]);
+    // When a loop fails, a delivery on its way gets a little longer: cut off, it would be sent twice.
+    const late = new AbortController();
+    failed.signal.addEventListener("abort", () => { setTimeout(() => late.abort(), this.o.finishMs ?? 30_000).unref(); });
+    const delivery = AbortSignal.any([outer, late.signal]);
     // Also for targets that are no longer used: their events may be queued for another one.
     for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
       if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
@@ -47,16 +74,28 @@ export class Proxy {
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
-      ...[...used].map((name) => guard(this.workLoop(name, signal))),
+      ...[...used].map((name) => guard(this.workLoop(name, signal, delivery))),
+      guard(this.signInLoop(signal)),
     ]);
     if (first !== undefined) throw first;
+  }
+
+  /** Polls may be hours apart or have stopped for good, so look at the saved sign-ins on their own. */
+  private async signInLoop(signal: AbortSignal): Promise<void> {
+    const names = [...this.began().keys()];
+    if (!this.o.signIn || !names.length) return;
+    for (;;) {
+      await sleep(this.o.signInCheckMs ?? 5000, signal);
+      if (signal.aborted) return;
+      for (const name of names) this.checkSignIn(name);
+    }
   }
 
   private now(): number { return this.o.now?.() ?? Date.now(); }
 
   private async pollLoop(sub: SubscriptionConfig, signal: AbortSignal): Promise<void> {
     const { state, log } = this.o;
-    const client = this.o.client(sub.server);
+    const client = this.o.client(sub.server, this.began().get(sub.server));
     const route = this.routes.get(sub.id)!;
     state.subscription(sub.id, route.source);
     let failures = 0;
@@ -67,6 +106,7 @@ export class Proxy {
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
         }, signal);
+        this.checkSignIn(sub.server);
         const added = state.recordPoll(sub.id, route, poll);
         if (failures) log("info", `${sub.id}: connected again`);
         failures = 0;
@@ -74,7 +114,8 @@ export class Proxy {
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
-        if (err instanceof StorageError || err instanceof StillRunningError) throw err;
+        if (err instanceof StorageError || err instanceof StillRunningError || err instanceof SignInChangedError) throw err;
+        this.checkSignIn(sub.server);
         if (signal.aborted) return;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
@@ -90,11 +131,16 @@ export class Proxy {
     }
   }
 
-  private async workLoop(name: string, signal: AbortSignal): Promise<void> {
+  private async workLoop(name: string, signal: AbortSignal, delivery: AbortSignal): Promise<void> {
     const { state, log } = this.o;
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
-    const env = targetEnv(this.o.config);
+    const env = withSignIns(targetEnv(this.o.config), this.began());
+    // An agent gets all sign-ins, also for servers that send it no events. A webhook gets
+    // none, so what it has accepted is done, whatever changed meanwhile.
+    const given = config.type === "webhook" ? [] : [...this.began().keys()];
+    const checkSignIns = () => { for (const server of given) this.checkSignIn(server); };
+    const feeding = this.o.config.subscriptions.filter((s) => s.target === name).map((s) => s.server);
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {
@@ -114,24 +160,29 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
+      for (const server of [...given, ...feeding]) this.checkSignIn(server);
       state.startRun(name, keys, this.now());
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
       const timeout = AbortSignal.timeout(Math.ceil(config.timeoutMinutes * 60_000));
       let result;
       try {
         result = await target.run(events, {
-          target: name, pidFile, env, sessionId: state.session(name, destination), signal: AbortSignal.any([signal, timeout]),
+          target: name, pidFile, env, sessionId: state.session(name, destination),
+          signal: AbortSignal.any([config.type === "webhook" ? delivery : signal, timeout]),
         });
       } catch (err) {
         if (err instanceof StillRunningError) throw err;
         // Stopping the proxy is not the event's fault: keep it, count nothing.
         if (signal.aborted) return;
+        checkSignIns();
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
         log("warn", `${name}: failed: ${message}`);
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
         continue;
       }
+      // The agent may have lost its access half way: keep the events, for the person to decide.
+      checkSignIns();
       if (result.sessionId) state.setSession(name, destination, result.sessionId);
       state.complete(keys);
       log("info", `${name}: done`);
