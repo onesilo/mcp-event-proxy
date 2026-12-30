@@ -91,18 +91,19 @@ const identity = (parts: unknown[]) => createHash("sha256").update(JSON.stringif
  * Where each subscription's events come from and go to, including whose sign-in
  * is used: another account is another source or destination. Prompts, models
  * and limits can change freely. `signIn` names the current OAuth sign-in of a
- * server. Claude gets all of them, so its conversation belongs to all of them.
+ * server. An agent we start gets all of them, so it belongs to all of them.
  * Without OAuth nothing is added, so those identities stay what they were.
  */
 export function routes(config: Config, signIn: (server: string) => string | undefined = () => undefined): Map<string, Route> {
-  const signIns = Object.keys(config.servers).filter((name) => config.servers[name]!.auth === "oauth")
+  const oauth = Object.keys(config.servers).filter((name) => config.servers[name]!.auth === "oauth")
     .sort().map((name) => [name, signIn(name) ?? null]);
+  const signIns = oauth.length ? [oauth] : [];
   return new Map(config.subscriptions.map((s) => {
     const t = config.targets[s.target]!;
     const from = config.servers[s.server]!;
     const destination = t.type === "webhook" ? [t.type, t.url, t.secretEnv ?? null]
-      : t.type === "command" ? [t.type, t.cwd, t.command]
-        : [t.type, t.cwd, t.command, t.mcpConfig ?? null, ...(signIns.length ? [signIns] : [])];
+      : t.type === "command" ? [t.type, t.cwd, t.command, ...signIns]
+        : [t.type, t.cwd, t.command, t.mcpConfig ?? null, ...signIns];
     return [s.id, {
       target: s.target,
       source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.tokenCommandEnv ?? null, s.event, s.arguments,

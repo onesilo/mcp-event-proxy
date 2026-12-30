@@ -1,10 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { checkPrivateDir, privateDir, readPrivate, saveJson } from "./files.ts";
+import { checkPrivateDir, privateDir, readPrivate, removeFile, saveJson } from "./files.ts";
 import { tryLock } from "./lock.ts";
 import { McpError } from "./mcp.ts";
 
@@ -109,10 +108,11 @@ export class OAuth {
    * A token for a program that cannot tell us the server refused it, so ask the
    * server first. When that gives no answer, the program will find out itself.
    */
-  async checkedToken(signIn?: string | null): Promise<string> {
+  async checkedToken(signIn: string | null = this.signIn() ?? null): Promise<string> {
     const token = await this.token(undefined, signIn);
     const status = await ping(this.url, limits.askMs, token).then((r) => r.status, () => 0);
-    return status === 401 ? this.token(token, signIn) : token;
+    // Read again in any case: the sign-in may have changed or been renewed while we asked.
+    return this.token(status === 401 ? token : undefined, signIn);
   }
 
   async login(show: (url: string) => void): Promise<void> {
@@ -174,7 +174,7 @@ export class OAuth {
       const saved = this.load(false);
       // Also ends a login that is still open in the browser, even a first one.
       saveJson(this.signedOut, randomUUID());
-      rmSync(this.file, { force: true });
+      removeFile(this.file);
       return !saved || this.revoke(saved);
     });
   }

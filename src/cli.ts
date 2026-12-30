@@ -83,13 +83,13 @@ async function main(): Promise<void> {
       return;
     }
     case "headers": {
-      const name = server();
+      // Only a sign-in: another way to get a token must not replace the one a run began with.
+      const auth = oauth();
       // Claude Code stops waiting after 10 seconds. A refresh token works once,
       // so finish and save the new one anyway: the next try finds it.
       for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
-      const token = config.servers[name]!.auth === "oauth" ? await oauth().checkedToken(signInOfRun(name))
-        : await readToken(name, config.servers[name]!, config.stateDir);
-      process.stdout.write(`${JSON.stringify(token ? { Authorization: `Bearer ${token}` } : {})}\n`);
+      const token = await auth.checkedToken(signInOfRun(server()));
+      process.stdout.write(`${JSON.stringify({ Authorization: `Bearer ${token}` })}\n`);
       return;
     }
     case "status": {
