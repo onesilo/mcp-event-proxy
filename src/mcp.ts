@@ -58,7 +58,7 @@ export class McpClient {
     let cursor: unknown;
     for (let page = 0; page < 50; page++) {
       const result = await this.call("events/list", cursor ? { cursor } : {}, undefined, signal);
-      if (Array.isArray(result.events)) all.push(...(result.events as EventType[]));
+      if (Array.isArray(result.events)) for (const e of result.events as EventType[]) all.push(e);
       cursor = result.nextCursor;
       if (!cursor) break;
     }
