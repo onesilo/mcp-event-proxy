@@ -91,30 +91,8 @@ export class McpClient {
     const token = renewed ?? await this.server.token();
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const id = this.nextId++;
-    const response = await fetch(this.server.url, {
-      method: "POST",
-      // A redirect could carry the token to another host.
-      redirect: "error",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": PROTOCOL_VERSION,
-        "mcp-method": method,
-        ...(name ? { "mcp-name": name } : {}),
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0", id, method,
-        params: {
-          ...params,
-          _meta: {
-            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
-            "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
-            "io.modelcontextprotocol/clientCapabilities": { extensions: { [EVENTS_EXTENSION]: {} } },
-          },
-        },
-      }),
+    const response = await send(this.server.url, {
+      id, method, params, name, token, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const text = await response.text();
     if (response.status === 401 && token && renewed === undefined) {
@@ -131,6 +109,37 @@ export class McpClient {
     if (!response.ok || !message?.result) throw new McpError(`${method}: unexpected answer (HTTP ${response.status})`);
     return message.result;
   }
+}
+
+/** One request as the protocol wants it. */
+export function send(url: string, r: {
+  id: number; method: string; params?: Record<string, unknown>; name?: string; token?: string; signal: AbortSignal;
+}): Promise<Response> {
+  return fetch(url, {
+    method: "POST",
+    // A redirect could carry the token to another host.
+    redirect: "error",
+    signal: r.signal,
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": PROTOCOL_VERSION,
+      "mcp-method": r.method,
+      ...(r.name ? { "mcp-name": r.name } : {}),
+      ...(r.token ? { authorization: `Bearer ${r.token}` } : {}),
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: r.id, method: r.method,
+      params: {
+        ...r.params,
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+          "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
+          "io.modelcontextprotocol/clientCapabilities": { extensions: { [EVENTS_EXTENSION]: {} } },
+        },
+      },
+    }),
+  });
 }
 
 interface RpcMessage {

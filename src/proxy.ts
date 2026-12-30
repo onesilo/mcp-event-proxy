@@ -144,8 +144,11 @@ export class Proxy {
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
     const env = withSignIns(targetEnv(this.o.config), this.began());
-    // All of them, because the agent gets all of them, also for servers that send it no events.
-    const checkSignIns = () => { for (const server of this.began().keys()) this.checkSignIn(server); };
+    // An agent gets all sign-ins, also for servers that send it no events. A webhook gets
+    // none, so what it has accepted is done, whatever changed meanwhile.
+    const given = config.type === "webhook" ? [] : [...this.began().keys()];
+    const checkSignIns = () => { for (const server of given) this.checkSignIn(server); };
+    const feeding = this.o.config.subscriptions.filter((s) => s.target === name).map((s) => s.server);
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {
@@ -166,7 +169,7 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
-      checkSignIns();
+      for (const server of [...given, ...feeding]) this.checkSignIn(server);
       state.startRun(name, keys, this.now());
       this.o.activity?.({ kind: "run-started", count: events.length });
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);

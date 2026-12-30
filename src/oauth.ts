@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { checkPrivateDir, privateDir, readPrivate, removeFile, saveJson } from "./files.ts";
 import { tryLock } from "./lock.ts";
-import { McpError } from "./mcp.ts";
+import { McpError, send } from "./mcp.ts";
 
 /**
  * Signing in to a server with OAuth 2.1, as the MCP authorization spec has it:
@@ -93,8 +93,8 @@ export class OAuth {
         grant_type: "refresh_token", refresh_token: now.refreshToken, resource: now.resource,
       });
       if ("error" in answer) {
-        if (["invalid_client", "unauthorized_client"].includes(answer.error)) this.save({ ...now, clientRefused: true });
-        if (["invalid_grant", "invalid_client", "unauthorized_client"].includes(answer.error)) {
+        if (REFUSED_CLIENT.has(answer.error)) this.save({ ...now, clientRefused: true });
+        if (answer.error === "invalid_grant" || REFUSED_CLIENT.has(answer.error)) {
           throw this.needsLogin("the sign-in has ended");
         }
         throw new McpError(`${this.name}: could not refresh the sign-in (${answer.error})`);
@@ -106,16 +106,18 @@ export class OAuth {
 
   /**
    * A token for a program that cannot tell us the server refused it, so ask the
-   * server first. When that gives no answer, the program will find out itself.
+   * server first. Without an answer in time, the saved one is the best we have.
    */
   async checkedToken(signIn: string | null = this.signIn() ?? null): Promise<string> {
     const token = await this.token(undefined, signIn);
-    const status = await ping(this.url, limits.askMs, token).then((r) => r.status, () => 0);
+    const status = await ask(this.url, limits.askMs, token).then((r) => r.status, () => 0);
     // Read again in any case: the sign-in may have changed or been renewed while we asked.
     return this.token(status === 401 ? token : undefined, signIn);
   }
 
   async login(show: (url: string) => void): Promise<void> {
+    // Also one for another address: a login for that may finish while this one is open.
+    const before = this.load(false)?.signIn;
     const saved = this.load();
     const signedOut = this.read(this.signedOut);
     const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url, this.trust);
@@ -146,7 +148,10 @@ export class OAuth {
       const answer = await tokenRequest(endpoints.token, client, {
         grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: verifier, resource,
       });
-      if ("error" in answer) throw new SignInError(`the server refused the sign-in (${answer.error})`);
+      if ("error" in answer) {
+        if (REFUSED_CLIENT.has(answer.error)) await this.refuseClient(client);
+        throw new SignInError(`the server refused the sign-in (${answer.error})`);
+      }
       const signedIn: Credentials = {
         version: 1, signIn: randomUUID(), serverUrl: this.url, resource, issuer, client,
         tokenEndpoint: endpoints.token, revocationEndpoint: endpoints.revocation,
@@ -154,7 +159,7 @@ export class OAuth {
       };
       const kept = await this.locked(async () => {
         // Somebody signed out, or signed in elsewhere, while the browser was open.
-        if (this.load()?.signIn !== saved?.signIn || this.read(this.signedOut) !== signedOut) return false;
+        if (this.load(false)?.signIn !== before || this.read(this.signedOut) !== signedOut) return false;
         this.save(signedIn);
         return true;
       });
@@ -166,6 +171,14 @@ export class OAuth {
       server.closeAllConnections();
       server.close();
     }
+  }
+
+  /** Unless another login replaced it meanwhile. */
+  private refuseClient(client: Client): Promise<void> {
+    return this.locked(async () => {
+      const now = this.load();
+      if (now?.client.id === client.id) this.save({ ...now, clientRefused: true });
+    });
   }
 
   /** Returns false when the server could not be told. The local copy is gone either way. */
@@ -236,15 +249,8 @@ interface Found {
 }
 
 /** Only the status and headers matter: a server checks the token before anything else. */
-async function ping(url: string, ms: number, token?: string): Promise<Response> {
-  const response = await fetch(url, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(ms),
-    headers: {
-      "content-type": "application/json", accept: "application/json, text/event-stream",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-  });
+async function ask(url: string, ms: number, token?: string): Promise<Response> {
+  const response = await send(url, { id: 1, method: "server/discover", token, signal: AbortSignal.timeout(ms) });
   await response.body?.cancel();
   return response;
 }
@@ -252,7 +258,7 @@ async function ping(url: string, ms: number, token?: string): Promise<Response> 
 /** Which authorization server speaks for this MCP server, and where its endpoints are. */
 async function discover(serverUrl: string, trust: Trust): Promise<Found> {
   const server = new URL(serverUrl);
-  const probe = await ping(serverUrl, REQUEST_TIMEOUT_MS);
+  const probe = await ask(serverUrl, REQUEST_TIMEOUT_MS);
   const challenge = probe.headers.get("www-authenticate") ?? "";
   const param = (name: string) => new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, "i").exec(challenge)?.[1];
   const hinted = param("resource_metadata");
@@ -373,6 +379,8 @@ const ERROR_CODES = new Set([
   "access_denied", "invalid_client", "invalid_grant", "invalid_request", "invalid_scope", "invalid_target", "server_error",
   "temporarily_unavailable", "unauthorized_client", "unsupported_grant_type", "unsupported_response_type",
 ]);
+/** The server no longer accepts the client itself. */
+const REFUSED_CLIENT = new Set(["invalid_client", "unauthorized_client"]);
 const errorCode = (value: unknown): string | undefined => typeof value === "string" && ERROR_CODES.has(value) ? value : undefined;
 
 async function tokenRequest(url: string, client: Client, form: Record<string, string>): Promise<Tokens | { error: string }> {
