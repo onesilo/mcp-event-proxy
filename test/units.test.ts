@@ -141,6 +141,22 @@ test("a detached program that keeps the output open does not hold up the run", a
   assert.equal((await createTarget(claude(bin, dir)).run([event()], { target: "c", signal })).sessionId, "x");
 });
 
+test("after a cancelled run, a detached program does not keep the proxy from exiting", async (t) => {
+  const dir = tempDir(t); const pid = join(dir, "pid");
+  const bin = script(dir, "c", `const c=require("child_process").spawn("/bin/sleep",["30"],{detached:true,stdio:["ignore","inherit","inherit"]});require("fs").writeFileSync(${JSON.stringify(pid)},String(c.pid));setInterval(()=>{},1000)`);
+  t.after(() => { try { process.kill(Number(readFileSync(pid, "utf8")), "SIGKILL"); } catch { /* gone */ } });
+  const main = join(dir, "main.mjs");
+  writeFileSync(main, `import { existsSync, readFileSync } from "node:fs";
+    import { runProcess } from ${JSON.stringify(new URL("../src/targets/process.ts", import.meta.url).href)};
+    const stop = new AbortController();
+    const wait = setInterval(() => { if (existsSync(${JSON.stringify(pid)}) && readFileSync(${JSON.stringify(pid)}, "utf8")) { clearInterval(wait); stop.abort(); } }, 10);
+    await runProcess(${JSON.stringify(bin)}, [], { cwd: ${JSON.stringify(dir)}, input: "", signal: stop.signal }).catch(() => console.log("cancelled"));`);
+  const proxy = spawn(process.execPath, [main], { stdio: ["ignore", "pipe", "ignore"] }); t.after(() => proxy.kill("SIGKILL"));
+  let out = ""; proxy.stdout.on("data", (d) => { out += d; });
+  const code = await Promise.race([new Promise((r) => proxy.once("exit", r)), new Promise((r) => { setTimeout(r, 10_000, "still running").unref(); })]);
+  assert.equal(code, 0); assert.match(out, /cancelled/); assert.equal(alive(Number(readFileSync(pid, "utf8"))), true, "it is not ours to stop");
+});
+
 test("a program whose process cannot be noted never starts", async (t) => {
   const dir = tempDir(t); const ran = join(dir, "ran");
   const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
