@@ -84,7 +84,11 @@ async function main(): Promise<void> {
     }
     case "headers": {
       const name = server();
-      const token = await readToken(name, config.servers[name]!, config.stateDir, undefined, signInOfRun(name));
+      // Claude Code stops waiting after 10 seconds. A refresh token works once,
+      // so finish and save the new one anyway: the next try finds it.
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => {});
+      const token = config.servers[name]!.auth === "oauth" ? await oauth().checkedToken(signInOfRun(name))
+        : await readToken(name, config.servers[name]!, config.stateDir);
       process.stdout.write(`${JSON.stringify(token ? { Authorization: `Bearer ${token}` } : {})}\n`);
       return;
     }

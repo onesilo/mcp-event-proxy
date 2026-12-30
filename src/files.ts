@@ -23,7 +23,13 @@ export function saveJson(file: string, data: unknown): void {
 /** Make a directory for secrets, and refuse one that others can use. */
 export function privateDir(dir: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
+  checkPrivateDir(dir);
+}
+
+/** The same check for a directory we only read from. A missing one is fine: there is nothing in it. */
+export function checkPrivateDir(dir: string): void {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) return;
   if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
     throw new Error(`${dir} must be a directory that is yours alone (chmod 700)`);
   }

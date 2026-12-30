@@ -62,7 +62,7 @@ node dist/cli.js run --config config.json
 
 With `"auth": "oauth"`, run `login` once per server. The proxy finds the server's sign-in page, opens it, and from then on renews the sign-in itself. It sends codes and tokens only to the server's own origin. If the server signs people in somewhere else, `login` names that origin, and you can allow it with `"authOrigins": ["https://login.example.com"]`.
 
-The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. A running proxy stops within seconds when the sign-in changes and needs a new start.
+The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. A Claude target can use every sign-in in the config, so a new one for any of these servers starts its conversation afresh and sets its waiting events aside. A running proxy stops within seconds when a sign-in changes and needs a new start.
 
 Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead.
 

@@ -20,7 +20,7 @@ async function authServer(t: TestContext) {
   const s = {
     origin: "", resource: undefined as unknown, meta: {} as Record<string, unknown>, ttl: 3600 as number | undefined,
     clients: new Map<string, string[]>(), codes: new Map<string, Record<string, string>>(),
-    access: "", refresh: "", issued: 0, refreshes: 0, revoked: [] as string[], tokenStatus: 0, hint: true,
+    access: "", refresh: "", issued: 0, refreshes: 0, revoked: [] as string[], tokenStatus: 0, tokenError: "temporarily_unavailable", slowMs: 0, hint: true,
   };
   const server = createServer((req, res) => {
     let text = "";
@@ -53,11 +53,11 @@ async function authServer(t: TestContext) {
       const form = Object.fromEntries(new URLSearchParams(text));
       if (url.pathname === "/revoke") { s.revoked.push(form.token!); json(200, {}); return; }
       if (url.pathname === "/token") {
-        if (s.tokenStatus) { json(s.tokenStatus, { error: "temporarily_unavailable" }); return; }
+        if (s.tokenStatus) { json(s.tokenStatus, { error: s.tokenError }); return; }
         if (form.grant_type === "refresh_token") {
           s.refreshes++;
           if (form.refresh_token !== s.refresh || form.client_secret !== "shh") { json(400, { error: "invalid_grant" }); return; }
-          issue(); return;
+          setTimeout(issue, s.slowMs); return;
         }
         const asked = s.codes.get(form.code!); s.codes.delete(form.code!);
         const challenge = createHash("sha256").update(form.code_verifier ?? "").digest("base64url");
@@ -315,4 +315,69 @@ test("a new sign-in is noticed when every subscription has stopped or waits for 
     await until(() => { const s = state.snapshot().subscriptions.a; return Boolean(s?.stopped ?? s?.lastPollAt); }, "polled");
     id = "two"; await assert.rejects(run, SignInChangedError); assert.equal(server.calls.length, 1);
   }
+});
+
+/** Run a real `headers s`, as Claude Code does. */
+function headersCommand(s: Auth, dir: string) {
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({ stateDir: dir, servers: { s: { url: `${s.origin}/mcp`, auth: "oauth" } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] }));
+  const cli = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "headers", "s", "--config", path]);
+  let out = ""; cli.stdout.on("data", (d) => { out += d; });
+  return { cli, done: new Promise<string>((r) => cli.once("close", () => r(out))) };
+}
+
+test("headers replaces a token the server ended early, and finishes a refresh when told to stop", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { accessToken: "ended" });
+  assert.equal(await headersCommand(s, dir).done, '{"Authorization":"Bearer access-2"}\n');
+  assert.equal(await headersCommand(s, dir).done, '{"Authorization":"Bearer access-2"}\n'); assert.equal(s.refreshes, 1);
+  await edit(dir, { refreshAt: 1 }); s.slowMs = 700;
+  const { cli, done } = headersCommand(s, dir);
+  await until(() => s.refreshes === 2, "refresh asked"); cli.kill("SIGTERM"); await done;
+  assert.equal(await oauth.token(), "access-3"); assert.equal(s.refreshes, 2);
+});
+
+test("a client the server no longer knows is registered again", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { refreshAt: 1 });
+  s.tokenStatus = 401; s.tokenError = "invalid_client"; await assert.rejects(oauth.token(), /has ended; run/);
+  s.tokenStatus = 0; await oauth.login(browser(s)); assert.equal(s.clients.size, 2);
+  await oauth.login(browser(s)); assert.equal(s.clients.size, 2, "the new one is kept");
+});
+
+test("a token without a useful life is kept until the server refuses it", async (t) => {
+  const s = await authServer(t); s.ttl = 0; const oauth = new OAuth("s", `${s.origin}/mcp`, tempDir(t));
+  await oauth.login(browser(s)); for (let i = 0; i < 3; i++) assert.equal(await oauth.token(), "access-1");
+  assert.equal(s.refreshes, 0);
+});
+
+test("a saved token is not used from a directory that others can change", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); await oauth.login(browser(s));
+  for (const d of [dir, join(dir, "auth")]) { chmodSync(d, 0o777); await assert.rejects(oauth.token(), /yours alone/); assert.throws(() => oauth.signIn(), /yours alone/); chmodSync(d, 0o700); }
+  renameSync(join(dir, "auth"), join(dir, "moved")); symlinkSync(join(dir, "moved"), join(dir, "auth")); await assert.rejects(oauth.token(), /yours alone/);
+});
+
+const two = (dir: string, url: string, type: string) => parseConfig({ stateDir: dir, servers: { s: { url, tokenEnv: "T" }, other: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: type === "claude" ? { type, prompt: "p", cwd: dir } : { type, command: ["x"], batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+
+test("a sign-in only the agent uses counts for its conversation and its runs", async (t) => {
+  const dir = tempDir(t); let id = "one";
+  const at = (v: string) => routes(two(dir, "https://y.test/mcp", "claude"), () => v).get("a")!;
+  assert.notEqual(at("one").destination, at("two").destination); assert.equal(at("one").source, at("two").source);
+  const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+  const config = two(dir, server.url, "command"); const state = new State(join(dir, "state.json"));
+  const proxy = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => { id = "two"; return {}; } }), log() {}, signInCheckMs: 3_600_000 });
+  await assert.rejects(proxy.run(new AbortController().signal), SignInChangedError); assert.equal(state.snapshot().queue.length, 1);
+});
+
+test("without OAuth the identities are those of the version before it", () => {
+  const config = parseConfig({ stateDir: "/s", servers: { s: { url: "https://x.test/mcp", tokenEnv: "T" } }, targets: { c: { type: "claude", prompt: "p", cwd: "/w" } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const sha = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex"); const t = config.targets.c as { command: unknown };
+  assert.deepEqual(routes(config).get("a"), { target: "c", source: sha(["https://x.test/mcp", "T", null, null, "n", {}]), destination: sha(["claude", "/w", t.command, null]) });
+});
+
+test("adopting also takes events that were still waiting", (t) => {
+  const dir = tempDir(t); const config = parseConfig({ stateDir: dir, servers: { s: { url: "https://x.test/mcp", auth: "oauth" } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const state = new State(join(dir, "state.json")); const before = routes(config, () => "one"); const after = routes(config, () => "two");
+  state.subscription("a", before.get("a")!.source); state.recordPoll("a", before.get("a")!, { events: [{ eventId: "e", name: "n" }], cursor: "c", truncated: false });
+  assert.deepEqual(state.retryDead(after, true), { queued: 1, kept: 0 }); assert.equal(state.reconcile(after), 0); assert.equal(state.snapshot().queue.length, 1);
 });

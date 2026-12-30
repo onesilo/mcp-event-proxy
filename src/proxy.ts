@@ -131,7 +131,8 @@ export class Proxy {
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
     const env = withSignIns(targetEnv(this.o.config), this.began());
-    const checkSignIns = () => { for (const s of this.o.config.subscriptions) if (s.target === name) this.checkSignIn(s.server); };
+    // All of them, because the agent gets all of them, also for servers that send it no events.
+    const checkSignIns = () => { for (const server of this.began().keys()) this.checkSignIn(server); };
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {

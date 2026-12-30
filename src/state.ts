@@ -152,6 +152,8 @@ export class State {
    */
   retryDead(routes: Map<string, Route>, adopt = false): { queued: number; kept: number } {
     let queued = 0;
+    // Events from before the change may still be waiting, when nothing ran since.
+    if (adopt) this.reconcile(routes);
     this.mutate((d) => {
       d.dead = d.dead.filter((e) => {
         const route = routes.get(e.subscription);
