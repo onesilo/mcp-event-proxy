@@ -6,16 +6,27 @@ export interface EventOccurrence {
   data?: unknown;
 }
 
-export interface QueuedEvent {
-  /** Subscription id + event id: what makes a repeat recognisable. */
+/** Where a subscription's events come from and go to, as configured now. */
+export interface Route {
+  target: string;
+  /** The server, event and arguments. */
+  source: string;
+  /** What the target name stands for: a program and folder, or a URL. */
+  destination: string;
+}
+
+export interface QueuedEvent extends Route {
+  /** Our own id for this entry. */
   key: string;
   subscription: string;
-  target: string;
   /** `gap`: the server said it skipped events, so the agent should catch up. */
   kind: "event" | "gap";
   event: EventOccurrence;
   queuedAt: string;
+  /** Runs that failed. */
   attempts: number;
+  /** Runs that began, finished or not. */
+  starts: number;
   /** Epoch ms before which this is not tried again. */
   notBefore: number;
   lastError?: string;
@@ -26,6 +37,8 @@ export interface TargetContext {
   /** Agent session to continue, when the target keeps one. */
   sessionId?: string;
   signal: AbortSignal;
+  /** The environment for a program, without the proxy's own secrets. */
+  env?: NodeJS.ProcessEnv;
   /** Where a target notes the program it started. */
   pidFile?: string;
 }

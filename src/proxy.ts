@@ -1,9 +1,10 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Config, SubscriptionConfig, TargetConfig } from "./config.ts";
+import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
-import type { State } from "./state.ts";
-import { stopLeftover } from "./targets/process.ts";
-import type { Target } from "./types.ts";
+import { type State, StorageError } from "./state.ts";
+import { StillRunningError, stopLeftover } from "./targets/process.ts";
+import type { Route, Target } from "./types.ts";
 
 export interface ProxyOptions {
   config: Config;
@@ -23,39 +24,57 @@ const MAX_RETRY_MS = 30 * 60_000;
 export class Proxy {
   private readonly o: ProxyOptions;
   private readonly wakes = new Map<string, () => void>();
-  constructor(options: ProxyOptions) { this.o = options; }
+  private readonly routes: Map<string, Route>;
+  constructor(options: ProxyOptions) { this.o = options; this.routes = routes(options.config); }
 
-  /** Runs until `signal` aborts. Events in progress then stay queued. */
-  async run(signal: AbortSignal): Promise<void> {
+  /**
+   * Runs until `signal` aborts. Events in progress then stay queued. If one
+   * loop fails for good, the others are stopped and waited for before this
+   * throws, so nothing is still running when the caller gives up the lock.
+   */
+  async run(outer: AbortSignal): Promise<void> {
+    const failed = new AbortController();
+    const signal = AbortSignal.any([outer, failed.signal]);
+    // Also for targets that are no longer used: their events may be queued for another one.
+    for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
+      if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
+    }
+    if (signal.aborted) return;
+    const lost = this.o.state.reconcile(this.routes);
+    if (lost) this.o.log("warn", `set aside ${lost} event(s) whose subscription or target was changed or removed`);
+    let first: unknown;
+    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => { first ??= err; failed.abort(); });
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
-      ...this.o.config.subscriptions.map((s) => this.pollLoop(s, signal)),
-      ...[...used].map((name) => this.workLoop(name, signal)),
+      ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
+      ...[...used].map((name) => guard(this.workLoop(name, signal))),
     ]);
+    if (first !== undefined) throw first;
   }
 
   private now(): number { return this.o.now?.() ?? Date.now(); }
 
   private async pollLoop(sub: SubscriptionConfig, signal: AbortSignal): Promise<void> {
-    const { state, log, config } = this.o;
+    const { state, log } = this.o;
     const client = this.o.client(sub.server);
-    const fingerprint = JSON.stringify([config.servers[sub.server]!.url, sub.event, sub.arguments]);
-    state.subscription(sub.id, fingerprint);
+    const route = this.routes.get(sub.id)!;
+    state.subscription(sub.id, route.source);
     let failures = 0;
     while (!signal.aborted) {
       let wait: number;
       try {
         const poll = await client.poll({
-          name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, fingerprint).cursor,
+          name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
         }, signal);
-        const added = state.recordPoll(sub.id, sub.target, poll);
+        const added = state.recordPoll(sub.id, route, poll);
         if (failures) log("info", `${sub.id}: connected again`);
         failures = 0;
         if (added) { log("info", `${sub.id}: ${added} new`); this.wakes.get(sub.target)?.(); }
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
+        if (err instanceof StorageError || err instanceof StillRunningError) throw err;
         if (signal.aborted) return;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
@@ -75,10 +94,11 @@ export class Proxy {
     const { state, log } = this.o;
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
+    const env = targetEnv(this.o.config);
+    const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
-    if (await stopLeftover(pidFile)) log("warn", `${name}: stopped a run left over from before a crash`);
     while (!signal.aborted) {
-      const at = state.nextAt(name);
+      const at = state.nextAt(name, this.now());
       if (at === undefined || at > this.now()) {
         await this.idle(name, at === undefined ? undefined : at - this.now(), signal);
         continue;
@@ -94,24 +114,27 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
-      state.startRun(name, this.now());
+      state.startRun(name, keys, this.now());
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
-      const timeout = AbortSignal.timeout(config.timeoutMinutes * 60_000);
+      const timeout = AbortSignal.timeout(Math.ceil(config.timeoutMinutes * 60_000));
+      let result;
       try {
-        const result = await target.run(events, {
-          target: name, pidFile, sessionId: state.session(name), signal: AbortSignal.any([signal, timeout]),
+        result = await target.run(events, {
+          target: name, pidFile, env, sessionId: state.session(name, destination), signal: AbortSignal.any([signal, timeout]),
         });
-        if (result.sessionId) state.setSession(name, result.sessionId);
-        state.complete(keys);
-        log("info", `${name}: done`);
       } catch (err) {
+        if (err instanceof StillRunningError) throw err;
         // Stopping the proxy is not the event's fault: keep it, count nothing.
         if (signal.aborted) return;
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
         log("warn", `${name}: failed: ${message}`);
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
+        continue;
       }
+      if (result.sessionId) state.setSession(name, destination, result.sessionId);
+      state.complete(keys);
+      log("info", `${name}: done`);
     }
   }
 

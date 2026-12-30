@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import type { Route } from "./types.ts";
 
 export interface ServerConfig {
   url: string;
@@ -8,6 +10,8 @@ export interface ServerConfig {
   tokenEnv?: string;
   /** Program that prints the bearer token, e.g. a password manager's CLI. */
   tokenCommand?: string[];
+  /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
+  tokenCommandEnv?: string[];
 }
 
 export interface SubscriptionConfig {
@@ -35,11 +39,14 @@ export interface ClaudeTargetConfig extends CommonTarget {
   cwd: string;
   command: string;
   permissionMode: string;
+  /** The only tools it can use. */
   allowedTools: string[];
   disallowedTools: string[];
   model?: string;
   mcpConfig?: string;
   maxBudgetUsd?: number;
+  /** Also load Claude Code's settings files, which can allow more tools and run hooks. */
+  inheritSettings: boolean;
   /** Continue one conversation across events. */
   keepSession: boolean;
 }
@@ -61,6 +68,39 @@ export interface Config {
   servers: Record<string, ServerConfig>;
   targets: Record<string, TargetConfig>;
   subscriptions: SubscriptionConfig[];
+}
+
+/** The environment for the programs we start, without the credentials we use ourselves. */
+export function targetEnv(config: Config, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const s of Object.values(config.servers)) {
+    for (const name of [s.tokenEnv, ...(s.tokenCommandEnv ?? [])]) if (name) delete clean[name];
+  }
+  for (const t of Object.values(config.targets)) if (t.type === "webhook" && t.secretEnv) delete clean[t.secretEnv];
+  return clean;
+}
+
+// Digests, because a URL, a command or an inline MCP config can hold a secret.
+const identity = (parts: unknown[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+
+/**
+ * Where each subscription's events come from and go to, including whose sign-in
+ * is used: another account is another source or destination. Prompts, models
+ * and limits can change freely.
+ */
+export function routes(config: Config): Map<string, Route> {
+  return new Map(config.subscriptions.map((s) => {
+    const t = config.targets[s.target]!;
+    const from = config.servers[s.server]!;
+    const destination = t.type === "webhook" ? [t.type, t.url, t.secretEnv ?? null]
+      : t.type === "command" ? [t.type, t.cwd, t.command]
+        : [t.type, t.cwd, t.command, t.mcpConfig ?? null];
+    return [s.id, {
+      target: s.target,
+      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.tokenCommandEnv ?? null, s.event, s.arguments]),
+      destination: identity(destination),
+    }];
+  }));
 }
 
 export class ConfigError extends Error {}
@@ -87,13 +127,15 @@ export function parseConfig(raw: unknown): Config {
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     const s = obj(value, at);
-    known(s, ["url", "tokenEnv", "tokenCommand"], at);
+    known(s, ["url", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
     if (s.tokenEnv !== undefined && s.tokenCommand !== undefined) fail(`${at}: use tokenEnv or tokenCommand, not both`);
+    if (s.tokenCommandEnv !== undefined && s.tokenCommand === undefined) fail(`${at}.tokenCommandEnv needs tokenCommand`);
     servers[name] = {
       url,
       tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
       tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
+      tokenCommandEnv: optional(s.tokenCommandEnv, (v) => list(v, `${at}.tokenCommandEnv`)),
     };
   }
 
@@ -131,27 +173,28 @@ const COMMON = ["type", "maxRunsPerHour", "batchSeconds", "maxBatch", "timeoutMi
 function target(value: unknown, at: string): TargetConfig {
   const t = obj(value, at);
   const common: CommonTarget = {
-    maxRunsPerHour: num(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
-    batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0),
-    maxBatch: num(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
-    timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01),
-    maxAttempts: num(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
+    maxRunsPerHour: int(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
+    batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0, 3600),
+    maxBatch: int(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
+    timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01, 1440),
+    maxAttempts: int(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
   };
   switch (t.type) {
     case "claude":
       known(t, [...COMMON, "prompt", "cwd", "command", "permissionMode", "allowedTools", "disallowedTools",
-        "model", "mcpConfig", "maxBudgetUsd", "keepSession"], at);
+        "model", "mcpConfig", "maxBudgetUsd", "inheritSettings", "keepSession"], at);
       return {
         ...common, type: "claude",
-        prompt: str(t.prompt, `${at}.prompt`),
+        prompt: instructions(t.prompt, `${at}.prompt`),
         cwd: path(t.cwd, `${at}.cwd`),
         command: t.command === undefined ? "claude" : program(t.command, `${at}.command`),
-        permissionMode: permissionMode(t.permissionMode ?? "default", `${at}.permissionMode`),
+        permissionMode: permissionMode(t.permissionMode ?? "dontAsk", `${at}.permissionMode`),
         allowedTools: list(t.allowedTools ?? [], `${at}.allowedTools`),
         disallowedTools: list(t.disallowedTools ?? [], `${at}.disallowedTools`),
         model: optional(t.model, (v) => str(v, `${at}.model`)),
         mcpConfig: optional(t.mcpConfig, (v) => path(v, `${at}.mcpConfig`)),
         maxBudgetUsd: optional(t.maxBudgetUsd, (v) => num(v, `${at}.maxBudgetUsd`, 0.01)),
+        inheritSettings: bool(t.inheritSettings ?? false, `${at}.inheritSettings`),
         keepSession: bool(t.keepSession ?? true, `${at}.keepSession`),
       };
     case "command":
@@ -168,6 +211,13 @@ function target(value: unknown, at: string): TargetConfig {
   }
 }
 
+/** They are one argument of a command, and Linux allows 128 KiB for one. */
+function instructions(v: unknown, at: string): string {
+  const s = str(v, at);
+  if (Buffer.byteLength(s) > 100_000) fail(`${at} is longer than 100 kB; put the details in a file in the target's folder and tell the agent to read it`);
+  return s;
+}
+
 function fail(message: string): never { throw new ConfigError(message); }
 function optional<T>(v: unknown, parse: (v: unknown) => T): T | undefined { return v === undefined ? undefined : parse(v); }
 function obj(v: unknown, at: string): Obj {
@@ -181,8 +231,14 @@ function str(v: unknown, at: string): string {
   if (typeof v !== "string" || !v.trim()) fail(`${at} must be text`);
   return v as string;
 }
-function num(v: unknown, at: string, min: number): number {
-  if (typeof v !== "number" || !Number.isFinite(v) || v < min) fail(`${at} must be a number of at least ${min}`);
+function num(v: unknown, at: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) {
+    fail(`${at} must be a number of at least ${min}${max < Number.MAX_SAFE_INTEGER ? ` and at most ${max}` : ""}`);
+  }
+  return v as number;
+}
+function int(v: unknown, at: string, min: number): number {
+  if (!Number.isSafeInteger(num(v, at, min))) fail(`${at} must be a whole number`);
   return v as number;
 }
 function bool(v: unknown, at: string): boolean {
@@ -217,6 +273,6 @@ function httpUrl(v: unknown, at: string): string {
 function permissionMode(v: unknown, at: string): string {
   const mode = str(v, at);
   if (mode === "bypassPermissions") fail(`${at}: bypassPermissions is refused, because events carry text written by other people`);
-  if (!["default", "acceptEdits", "auto", "dontAsk", "plan"].includes(mode)) fail(`${at} "${mode}" is not a permission mode`);
+  if (!["dontAsk", "acceptEdits", "auto"].includes(mode)) fail(`${at} "${mode}" must be dontAsk, acceptEdits or auto`);
   return mode;
 }

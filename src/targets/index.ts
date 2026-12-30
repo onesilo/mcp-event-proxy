@@ -14,7 +14,9 @@ export function createTarget(config: TargetConfig): Target {
 
 function body(events: QueuedEvent[]): string {
   return JSON.stringify({
-    events: events.map((e) => ({ subscription: e.subscription, kind: e.kind, attempt: e.attempts + 1, ...e.event })),
+    events: events.map((e) => ({
+      subscription: e.subscription, kind: e.kind, earlierRuns: e.starts,
+      eventId: e.event.eventId, name: e.event.name, timestamp: e.event.timestamp, data: e.event.data })),
   });
 }
 
@@ -24,7 +26,7 @@ class CommandTarget implements Target {
   constructor(config: CommandTargetConfig) { this.config = config; }
   async run(events: QueuedEvent[], ctx: TargetContext): Promise<TargetResult> {
     const [program, ...args] = this.config.command;
-    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile });
+    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env });
     if (run.code !== 0) throw new Error(`${program} stopped with code ${run.code}: ${run.stderr.trim().slice(-400)}`);
     return { summary: run.stdout.trim().slice(0, 500) };
   }

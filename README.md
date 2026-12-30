@@ -12,10 +12,10 @@ An agent that only sees events while its window is open misses the rest. This pr
 
 - **Nothing is dropped quietly.** The position in the event stream and the events themselves are saved in one atomic write. After a crash or a restart it goes on from there. If the server says it skipped some, your agent is told to catch up.
 - **An event is done when the agent's run finishes**, not when it was handed over. A failed run is tried again with growing waits, then set aside where `status` shows it.
-- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open.
+- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open. A run is over when every program in its process group has ended; anything left is stopped. A program that detaches itself on purpose is not followed.
 - **An hourly limit** stops two agents from waking each other forever.
 
-An event can be handled twice, for example if the computer stops in the middle of a run. The agent is told when an event is a retry.
+An event can be handled twice, for example if the computer stops in the middle of a run. The agent is told when an earlier run already began on it.
 
 ## Set up
 
@@ -38,7 +38,6 @@ node dist/cli.js run --config config.json
       "type": "claude",
       "cwd": "~/projects/my-project",
       "prompt": "Read the new messages and reply if someone asked you something.",
-      "permissionMode": "default",
       "allowedTools": ["Read", "mcp__example__*"],
       "maxRunsPerHour": 20
     }
@@ -54,7 +53,7 @@ node dist/cli.js run --config config.json
 | `run` | Polls the servers and runs the targets |
 | `events <server>` | Lists the events a server offers |
 | `status` | Shows subscriptions, waiting events and failed ones |
-| `retry` | Queues the failed events again |
+| `retry` | Queues the failed events again. Events from before a change of server, sign-in, event or target stay aside unless you add `--adopt` |
 
 ## Targets
 
@@ -70,10 +69,11 @@ A webhook only proves that the other side accepted the event, not that an agent 
 
 Events can carry text written by strangers, and your agent acts with your permissions.
 
-- The agent gets event data in a marked block, after your instructions, and is told not to follow instructions in it. That lowers the risk of prompt injection. It does not remove it, so **allow only the tools the job needs**.
-- Tools you did not allow are refused, since nobody is there to answer a prompt. `bypassPermissions` is not accepted.
-- Event data goes to stdin, never into a command line, and no shell is used.
-- Tokens come from an environment variable or a command, not from the config file. The state file holds event data and is readable only by you.
+- Your instructions go in the system prompt. Event data goes in the message, marked as data, and the agent is told not to follow instructions in it. That lowers the risk of prompt injection. It does not remove it, so **list only the tools the job needs**.
+- For Claude Code, `allowedTools` is the limit. Built-in tools that are not listed are not available, other calls are refused, and your settings files are not loaded, because they could allow more. Listing `Bash(git *)` makes Bash available, and Claude Code also lets it run commands that only read.
+- Three settings loosen this: `permissionMode` `acceptEdits` or `auto`, and `inheritSettings`. `bypassPermissions` is not accepted.
+- Event data goes to stdin, never into a command line. A one-line fixed shell script holds each program until the proxy has noted its process; it never interprets your command or the events.
+- Tokens come from an environment variable or a command, not from the config file. Those variables are not passed on to the agent. If a `tokenCommand` reads a credential from the environment, name the variable in `tokenCommandEnv`, so the agent does not get that either. The state file holds event data and is readable only by you.
 
 ## Not there yet
 
