@@ -86,6 +86,10 @@ If reinstall resolves the same configured command to a different executable or
 a token command to a different working folder, it refuses to continue unless
 you explicitly add `--adopt` to service install. Do that only if the old cursor,
 waiting events and conversation belong to the new program and sign-in.
+The installed plist is attested by its private generation manifest, so updating
+the program's launch template does not turn its own older job into an unmanaged
+one. A hand-edited plist is refused. Reinstall the pre-release service before
+updating further to migrate its original, unattested template.
 It does not copy your config or credentials into the plist, but it does record
 your `PATH` and `XDG_STATE_HOME` at install, so your agent finds the programs and the sign-in you do.
 When you sign in to a server again, the service restarts by itself. An agent

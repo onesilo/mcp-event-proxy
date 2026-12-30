@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   configuredService, createManifest, installService, launchctlTimeout, notificationArguments,
-  paths, readManifest, manifestPath, manifestText, programArguments, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
+  paths, readManifest, manifestPath, manifestText, programArguments, plist, plistDigest, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
 import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-activity.ts";
@@ -157,6 +157,59 @@ test("a modified plist or a different loaded job is never stopped or replaced", 
   assert.throws(() => uninstallService(e), /unmanaged or changed/);
   assert.equal(calls.filter((c) => c[0] === "bootout").length, 0);
   assert.equal(readFileSync(p.plist, "utf8"), original);
+});
+
+test("an attested older plist template can be reinstalled or uninstalled", (t) => {
+  for (const reinstall of [true, false]) {
+    const f = fixture(t); if (!f) return;
+    const { e, home, file, calls } = f; const p = paths(home);
+    const manifest = createManifest(file, e);
+    // Simulate an earlier release's different template without hand editing a
+    // live job: its own manifest attested to the bytes it originally rendered.
+    const older = (f: string) => plist(manifest, f).replace("<key>ThrottleInterval</key><integer>30</integer>", "<key>ThrottleInterval</key><integer>45</integer>");
+    const placeholder = "/placeholder-for-old-manifest.json";
+    manifest.plistDigest = plistDigest(older(placeholder), placeholder);
+    const oldFile = manifestPath(home, manifest), oldPlist = older(oldFile);
+    mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(p.plist), { recursive: true, mode: 0o755 });
+    writeFileSync(oldFile, manifestText(manifest), { mode: 0o600 });
+    writeFileSync(p.plist, oldPlist, { mode: 0o600 });
+    e.launchctl(["bootstrap", `gui/${e.uid}`, p.plist]); // mocked job only
+    assert.deepEqual(serviceStatus(e), { installed: true, loaded: true, running: true });
+    assert.deepEqual(readManifest(e), manifest);
+    assert.notEqual(oldPlist, plist(manifest, oldFile));
+    if (reinstall) {
+      assert.equal(installService(file, e).changed, true);
+      assert.equal(calls.filter((c) => c[0] === "bootout").length, 1);
+      assert.equal(calls.filter((c) => c[0] === "bootstrap").length, 2);
+      assert.equal(existsSync(oldFile), false);
+      const current = readManifest(e), currentFile = manifestPath(home, current);
+      assert.notEqual(currentFile, oldFile);
+      assert.equal(readFileSync(p.plist, "utf8"), plist(current, currentFile));
+      assert.equal(installService(file, e).changed, false);
+    }
+    assert.equal(uninstallService(e), true);
+    assert.equal(existsSync(oldFile), false);
+    assert.equal(existsSync(p.plist), false);
+    assert.deepEqual(serviceStatus(e), { installed: false, loaded: false, running: false });
+  }
+});
+
+test("a pre-release manifest with the original exact template migrates on reinstall", (t) => {
+  const f = fixture(t); if (!f) return;
+  const { e, home, file } = f; const p = paths(home);
+  const old = createManifest(file, e); delete old.plistDigest;
+  const oldFile = manifestPath(home, old);
+  mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(p.plist), { recursive: true, mode: 0o755 });
+  writeFileSync(oldFile, manifestText(old), { mode: 0o600 });
+  writeFileSync(p.plist, plist(old, oldFile), { mode: 0o600 });
+  e.launchctl(["bootstrap", `gui/${e.uid}`, p.plist]);
+  assert.equal(serviceStatus(e).installed, true);
+  assert.equal(installService(file, e).changed, true);
+  assert.match(readManifest(e).plistDigest!, /^[a-f0-9]{64}$/);
+  assert.equal(existsSync(oldFile), false);
+  assert.equal(uninstallService(e), true);
 });
 
 test("interrupted publication leaves the previous plist referring to its own generation", (t) => {

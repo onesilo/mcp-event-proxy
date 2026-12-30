@@ -40,6 +40,8 @@ export interface Manifest {
   path: string[];
   /** What the shell said about where state is kept, so that the service and its agents look there too. */
   stateHome: string;
+  /** Digest of the plist as installed, with its self-referential manifest path normalized. */
+  plistDigest?: string;
 }
 
 export interface ServiceEnvironment {
@@ -241,12 +243,15 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
   const cli = realpathSync(e.cli);
   if (!statSync(cli).isFile()) throw new Error("Install the built CLI before installing the service.");
   ensureLocalState(config.stateDir, e);
-  return {
+  const manifest: Manifest = {
     version: 1, configPath, configStamp: stamp, stateDir: config.stateDir,
     node: nodeProgram(e), cli, pins: pinCommands(config, e),
     path: e.path.split(delimiter).filter(isAbsolute),
     stateHome: e.stateHome ?? join(e.home, ".local", "state"),
   };
+  // The manifest's own digest determines its filename. Normalize that one
+  // argument first so the installed plist can be attested without a cycle.
+  return { ...manifest, plistDigest: plistDigest(plist(manifest, MANIFEST_REFERENCE), MANIFEST_REFERENCE) };
 }
 
 /** A changed configured program requires another explicit install; no PATH fallback in the daemon. */
@@ -340,7 +345,33 @@ ${args}
 `;
 }
 
-interface Installation { file: string; manifest: Manifest; spec: string }
+const MANIFEST_REFERENCE = "/__mcp_event_proxy_manifest_reference__.json";
+
+/** Ownership is tied to the installed bytes, not whichever template is current now. */
+export function plistDigest(spec: string, file: string): string {
+  const parts = spec.split(`<string>${xml(file)}</string>`);
+  if (parts.length !== 2) throw new Error("Invalid manifest reference in the LaunchAgent.");
+  return createHash("sha256").update(parts.join(`<string>${MANIFEST_REFERENCE}</string>`)).digest("hex");
+}
+
+function unxml(text: string): string {
+  const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  if (/&(?!amp;|lt;|gt;|quot;|apos;)/.test(text)) throw new Error("Invalid plist string.");
+  return text.replace(/&(amp|lt|gt|quot|apos);/g, (_, key: string) => entities[key]!);
+}
+
+/** Read the actual arguments from an attested plist, including whitespace in paths.
+ * An older template may use a different argument layout from today's renderer. */
+function installedArguments(spec: string): string[] {
+  const label = /<key>Label<\/key>\s*<string>([^<]*)<\/string>/.exec(spec)?.[1];
+  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(spec)?.[1];
+  if (label !== SERVICE_LABEL || block === undefined || block.replace(/<string>[^<]*<\/string>/g, "").trim()) {
+    throw new Error("Invalid LaunchAgent label or arguments.");
+  }
+  return [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => unxml(m[1]!));
+}
+
+interface Installation { file: string; manifest: Manifest; spec: string; args: string[] }
 
 function readManifestFile(e: ServiceEnvironment, file: string): Manifest {
   const p = paths(e.home);
@@ -362,12 +393,19 @@ function installation(e: ServiceEnvironment): Installation | undefined {
   if (!optionalStat(p.plist)) return undefined;
   try {
     const spec = readPrivate(p.plist, e.uid);
-    const match = /\/(service-[a-f0-9]{64}\.json)<\/string>/.exec(spec);
-    if (!match) throw new Error("No manifest reference.");
-    const file = join(p.dir, match[1]!);
+    const args = installedArguments(spec);
+    const refs = args.filter((arg) => isAbsolute(arg) && dirname(arg) === p.dir && /^service-[a-f0-9]{64}\.json$/.test(basename(arg)));
+    if (refs.length !== 1) throw new Error("No unique manifest reference.");
+    const file = refs[0]!;
     const manifest = readManifestFile(e, file);
-    if (plist(manifest, file) !== spec) throw new Error("Plist differs.");
-    return { file, manifest, spec };
+    // Pre-release manifests written before attestation can be migrated if
+    // their plist still matches that known template (unchanged in this build).
+    if (manifest.plistDigest === undefined ? plist(manifest, file) !== spec
+      : !/^[a-f0-9]{64}$/.test(manifest.plistDigest) || plistDigest(spec, file) !== manifest.plistDigest) {
+      throw new Error("Plist differs.");
+    }
+    if (args[0] !== manifest.node || args[1] !== manifest.cli) throw new Error("Plist program differs from manifest.");
+    return { file, manifest, spec, args };
   } catch {
     throw new Error("An unmanaged or modified LaunchAgent exists; refusing to change it.");
   }
@@ -390,7 +428,7 @@ function checkLoaded(e: ServiceEnvironment, job: { ok: boolean; stdout: string }
     const block = /^\s*arguments = \{\s*\n([\s\S]*?)^\s*\}/m.exec(job.stdout)?.[1];
     const args = block?.split(/\r?\n/).map((a) => a.trim()).filter(Boolean);
     if (path === paths(e.home).plist && program === active.manifest.node
-      && JSON.stringify(args) === JSON.stringify(programArguments(active.manifest, active.file))) return;
+      && JSON.stringify(args) === JSON.stringify(active.args)) return;
   }
   throw new Error("An unmanaged or changed LaunchAgent is loaded; refusing to stop it.");
 }
@@ -456,7 +494,8 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
   const file = manifestPath(e.home, manifest);
   const data = manifestText(manifest);
   const spec = plist(manifest, file);
-  if (active?.file === file && job.ok) return { changed: false, environmentWarning };
+  if (plistDigest(spec, file) !== manifest.plistDigest) throw new Error("Could not attest the service plist.");
+  if (active?.file === file && active.spec === spec && job.ok) return { changed: false, environmentWarning };
   // Routes use the written config to stay compatible with foreground runs.
   // If reinstall resolves an unchanged bare command somewhere else, ask
   // before carrying its old cursor, queue or conversation into that program.
