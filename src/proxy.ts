@@ -20,6 +20,7 @@ export interface ProxyOptions {
   /** Tests shorten the waits. */
   minPollMs?: number;
   retryBaseMs?: number;
+  signInCheckMs?: number;
   now?(): number;
 }
 
@@ -69,8 +70,20 @@ export class Proxy {
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
       ...[...used].map((name) => guard(this.workLoop(name, signal))),
+      guard(this.signInLoop(signal)),
     ]);
     if (first !== undefined) throw first;
+  }
+
+  /** Polls may be hours apart or have stopped for good, so look at the saved sign-ins on their own. */
+  private async signInLoop(signal: AbortSignal): Promise<void> {
+    const names = [...this.began().keys()];
+    if (!this.o.signIn || !names.length) return;
+    for (;;) {
+      await sleep(this.o.signInCheckMs ?? 5000, signal);
+      if (signal.aborted) return;
+      for (const name of names) this.checkSignIn(name);
+    }
   }
 
   private now(): number { return this.o.now?.() ?? Date.now(); }

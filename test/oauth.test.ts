@@ -13,7 +13,7 @@ import { limits, OAuth, SignInChangedError } from "../src/oauth.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State } from "../src/state.ts";
 import { signInOfRun } from "../src/token.ts";
-import { fakeServer, tempDir } from "./helpers.ts";
+import { fakeServer, tempDir, until } from "./helpers.ts";
 
 /** An MCP server and its authorization server, with refresh tokens that work once. */
 async function authServer(t: TestContext) {
@@ -302,5 +302,17 @@ test("a run during which the sign-in changed does not finish its events", async 
     await assert.rejects(new Proxy({ config, state, signIn: () => id, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => target, log() {} }).run(new AbortController().signal), SignInChangedError);
     assert.equal(seen, "one"); assert.equal(state.snapshot().queue.length, 1); assert.deepEqual(state.snapshot().sessions, {});
     assert.equal(state.reconcile(routes(config, () => id)), 1);
+  }
+});
+
+test("a new sign-in is noticed when every subscription has stopped or waits for hours", async (t) => {
+  for (const reply of [{ error: { code: -32602, message: "no" } }, { result: { events: [], cursor: "c", nextPollMs: 3_600_000 } }]) {
+    const dir = tempDir(t); let id = "one"; const server = await fakeServer(t, () => reply);
+    const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url, auth: "oauth" } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+    const state = new State(join(dir, "state.json"));
+    const run = new Proxy({ config, state, signIn: () => id, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => ({}) }), log() {}, signInCheckMs: 10 }).run(new AbortController().signal);
+    run.catch(() => {});
+    await until(() => { const s = state.snapshot().subscriptions.a; return Boolean(s?.stopped ?? s?.lastPollAt); }, "polled");
+    id = "two"; await assert.rejects(run, SignInChangedError); assert.equal(server.calls.length, 1);
   }
 });
