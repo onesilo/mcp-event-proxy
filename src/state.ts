@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, readFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import type { EventOccurrence, QueuedEvent } from "./types.ts";
 
 const SEEN_LIMIT = 2000;
-const DEAD_LIMIT = 200;
 
 interface SubscriptionState {
   /** Changes when the event name, arguments or server change: old cursors do not carry over. */
@@ -44,9 +43,19 @@ export class State {
   subscription(id: string, fingerprint: string): SubscriptionState {
     const found = this.data.subscriptions[id];
     if (found && found.fingerprint === fingerprint) return found;
-    const fresh: SubscriptionState = { fingerprint, cursor: null, seen: [] };
-    this.mutate((d) => { d.subscriptions[id] = fresh; });
+    this.mutate((d) => {
+      d.subscriptions[id] = { fingerprint, cursor: null, seen: [] };
+      setAside(d, (e) => e.subscription === id, "the subscription's settings changed");
+    });
     return this.data.subscriptions[id]!;
+  }
+
+  /** Set aside waiting events that no configured subscription and target would run. */
+  reconcile(targets: Map<string, string>): number {
+    const lost = (e: QueuedEvent) => targets.get(e.subscription) !== e.target;
+    const count = this.data.queue.filter(lost).length;
+    if (count) this.mutate((d) => setAside(d, lost, "its subscription or target is no longer configured"));
+    return count;
   }
 
   /** Save a poll's answer. Returns how many events were new. */
@@ -61,13 +70,14 @@ export class State {
       const seen = new Set(sub.seen);
       const push = (kind: QueuedEvent["kind"], event: EventOccurrence) => {
         d.queue.push({
-          key: `${id}:${event.eventId}`, subscription: id, target, kind, event,
-          queuedAt, attempts: 0, notBefore: 0,
+          key: randomUUID(), subscription: id, target, kind, event,
+          queuedAt, attempts: 0, starts: 0, notBefore: 0,
         });
         added++;
       };
-      // Without a cursor the server keeps no history, so there is no gap to report.
-      if (poll.truncated && poll.cursor !== null) push("gap", { eventId: `gap-${randomUUID()}`, name: "gap", timestamp: queuedAt });
+      // An event type without history has no cursor, and then no gap to report.
+      // Losing a cursor we had is one.
+      if (poll.cursor !== null ? poll.truncated : sub.cursor !== null) push("gap", { eventId: `gap-${randomUUID()}`, name: "gap", timestamp: queuedAt });
       for (const event of poll.events) {
         if (seen.has(event.eventId)) continue;
         seen.add(event.eventId);
@@ -77,7 +87,7 @@ export class State {
       sub.cursor = poll.cursor;
       sub.lastPollAt = queuedAt;
       delete sub.stopped;
-    }, poll.events.length > 0 || poll.cursor !== this.data.subscriptions[id]?.cursor
+    }, poll.events.length > 0 || poll.truncated || poll.cursor !== this.data.subscriptions[id]?.cursor
       || this.data.subscriptions[id]?.stopped !== undefined);
     return added;
   }
@@ -115,7 +125,7 @@ export class State {
         e.notBefore = at;
         return true;
       });
-      d.dead = [...d.dead, ...dead].slice(-DEAD_LIMIT);
+      d.dead.push(...dead);
     });
     return dead;
   }
@@ -135,8 +145,12 @@ export class State {
     this.mutate((d) => { if (id) d.sessions[target] = id; else delete d.sessions[target]; });
   }
 
-  startRun(target: string, now: number): void {
-    this.mutate((d) => { d.runs[target] = [...(d.runs[target] ?? []).filter((t) => t > now - 3_600_000), now]; });
+  startRun(target: string, keys: string[], now: number): void {
+    const begun = new Set(keys);
+    this.mutate((d) => {
+      for (const e of d.queue) if (begun.has(e.key)) e.starts++;
+      d.runs[target] = [...(d.runs[target] ?? []).filter((t) => t > now - 3_600_000), now];
+    });
   }
 
   /** Epoch ms when a run is allowed again, or 0 for now. */
@@ -154,6 +168,11 @@ export class State {
     if (persist) save(this.file, next);
     this.data = next;
   }
+}
+
+function setAside(d: Data, match: (e: QueuedEvent) => boolean, reason: string): void {
+  d.dead.push(...d.queue.filter(match).map((e) => ({ ...e, lastError: reason })));
+  d.queue = d.queue.filter((e) => !match(e));
 }
 
 function load(file: string): Data {
@@ -174,33 +193,11 @@ function save(file: string, data: Data): void {
   const tmp = `${file}.${process.pid}.tmp`;
   const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, JSON.stringify(data));
+    writeFileSync(fd, JSON.stringify(data));
     fsyncSync(fd);
   } finally { closeSync(fd); }
   renameSync(tmp, file);
-}
-
-/** One proxy per state directory: two would run every event twice. */
-export function acquireLock(dir: string): () => void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, "lock");
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(file, "wx", 0o600);
-      writeSync(fd, String(process.pid));
-      closeSync(fd);
-      return () => rmSync(file, { force: true });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const pid = Number(readFileSync(file, "utf8"));
-      if (pid && pid !== process.pid && alive(pid)) throw new Error(`already running (process ${pid})`);
-      rmSync(file, { force: true });
-    }
-  }
-  throw new Error("could not take the lock");
-}
-
-function alive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; }
-  catch (err) { return (err as NodeJS.ErrnoException).code === "EPERM"; }
+  // The rename itself must reach the disk too.
+  const dir = openSync(dirname(file), "r");
+  try { fsyncSync(dir); } finally { closeSync(dir); }
 }

@@ -1,8 +1,8 @@
 import { join } from "node:path";
-import type { Config, SubscriptionConfig, TargetConfig } from "./config.ts";
+import { type Config, type SubscriptionConfig, type TargetConfig, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
 import type { State } from "./state.ts";
-import { stopLeftover } from "./targets/process.ts";
+import { StillRunningError, stopLeftover } from "./targets/process.ts";
 import type { Target } from "./types.ts";
 
 export interface ProxyOptions {
@@ -25,13 +25,24 @@ export class Proxy {
   private readonly wakes = new Map<string, () => void>();
   constructor(options: ProxyOptions) { this.o = options; }
 
-  /** Runs until `signal` aborts. Events in progress then stay queued. */
-  async run(signal: AbortSignal): Promise<void> {
+  /**
+   * Runs until `signal` aborts. Events in progress then stay queued. If one
+   * loop fails for good, the others are stopped and waited for before this
+   * throws, so nothing is still running when the caller gives up the lock.
+   */
+  async run(outer: AbortSignal): Promise<void> {
+    const failed = new AbortController();
+    const signal = AbortSignal.any([outer, failed.signal]);
+    const lost = this.o.state.reconcile(new Map(this.o.config.subscriptions.map((s) => [s.id, s.target])));
+    if (lost) this.o.log("warn", `set aside ${lost} event(s) whose subscription or target is gone`);
+    let first: unknown;
+    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => { first ??= err; failed.abort(); });
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
-      ...this.o.config.subscriptions.map((s) => this.pollLoop(s, signal)),
-      ...[...used].map((name) => this.workLoop(name, signal)),
+      ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
+      ...[...used].map((name) => guard(this.workLoop(name, signal))),
     ]);
+    if (first !== undefined) throw first;
   }
 
   private now(): number { return this.o.now?.() ?? Date.now(); }
@@ -75,6 +86,7 @@ export class Proxy {
     const { state, log } = this.o;
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
+    const env = targetEnv(this.o.config);
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     if (await stopLeftover(pidFile)) log("warn", `${name}: stopped a run left over from before a crash`);
     while (!signal.aborted) {
@@ -94,24 +106,27 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
-      state.startRun(name, this.now());
+      state.startRun(name, keys, this.now());
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
       const timeout = AbortSignal.timeout(config.timeoutMinutes * 60_000);
+      let result;
       try {
-        const result = await target.run(events, {
-          target: name, pidFile, sessionId: state.session(name), signal: AbortSignal.any([signal, timeout]),
+        result = await target.run(events, {
+          target: name, pidFile, env, sessionId: state.session(name), signal: AbortSignal.any([signal, timeout]),
         });
-        if (result.sessionId) state.setSession(name, result.sessionId);
-        state.complete(keys);
-        log("info", `${name}: done`);
       } catch (err) {
+        if (err instanceof StillRunningError) throw err;
         // Stopping the proxy is not the event's fault: keep it, count nothing.
         if (signal.aborted) return;
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
         log("warn", `${name}: failed: ${message}`);
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
+        continue;
       }
+      if (result.sessionId) state.setSession(name, result.sessionId);
+      state.complete(keys);
+      log("info", `${name}: done`);
     }
   }
 

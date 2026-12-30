@@ -129,3 +129,26 @@ test("the agent's session is remembered between runs", async (t) => {
   await until(() => seen.length === 2, "second");
   assert.deepEqual(seen, [undefined, "sess-1"]);
 });
+
+test("when one loop fails for good, the others stop before run() gives up", async (t) => {
+  const dir = tempDir(t); let polls = 0; let stopped = false; const f = feed();
+  const server = await fakeServer(t, (r) => { polls++; return f.answer(r); });
+  const config = parseConfig({
+    stateDir: dir, servers: { s: { url: server.url } },
+    targets: { a: { type: "command", command: ["true"], batchSeconds: 0 }, b: { type: "command", command: ["true"], batchSeconds: 0 } },
+    subscriptions: ["a", "b"].map((x) => ({ id: x, server: "s", event: "thing.changed", target: x })),
+  });
+  const state = new State(join(dir, "state.json")); let bRunning = false;
+  const run: Run = async (_e, ctx) => {
+    if (ctx.target === "a") { await until(() => bRunning, "b runs"); return {}; }
+    bRunning = true;
+    return new Promise((_r, reject) => ctx.signal.addEventListener("abort", () => setTimeout(() => { stopped = true; reject(new Error("x")); }, 50)));
+  };
+  state.complete = () => { throw new Error("disk full"); };
+  const done = new Proxy({ config, state, client: () => new McpClient({ url: server.url, token: async () => undefined }), target: () => ({ run }), log() {}, minPollMs: 1 }).run(new AbortController().signal);
+  const failed = assert.rejects(done, /disk full/);
+  await until(() => Object.values(state.snapshot().subscriptions).filter((s) => s.cursor).length === 2, "both polled"); f.add("e");
+  await failed;
+  assert.equal(stopped, true);
+  const n = polls; await new Promise((r) => setTimeout(r, 50)); assert.equal(polls, n);
+});

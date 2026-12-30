@@ -35,11 +35,14 @@ export interface ClaudeTargetConfig extends CommonTarget {
   cwd: string;
   command: string;
   permissionMode: string;
+  /** The only tools it can use. */
   allowedTools: string[];
   disallowedTools: string[];
   model?: string;
   mcpConfig?: string;
   maxBudgetUsd?: number;
+  /** Also load Claude Code's settings files, which can allow more tools and run hooks. */
+  inheritSettings: boolean;
   /** Continue one conversation across events. */
   keepSession: boolean;
 }
@@ -61,6 +64,14 @@ export interface Config {
   servers: Record<string, ServerConfig>;
   targets: Record<string, TargetConfig>;
   subscriptions: SubscriptionConfig[];
+}
+
+/** The environment for the programs we start, without the credentials we use ourselves. */
+export function targetEnv(config: Config, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const s of Object.values(config.servers)) if (s.tokenEnv) delete clean[s.tokenEnv];
+  for (const t of Object.values(config.targets)) if (t.type === "webhook" && t.secretEnv) delete clean[t.secretEnv];
+  return clean;
 }
 
 export class ConfigError extends Error {}
@@ -131,27 +142,28 @@ const COMMON = ["type", "maxRunsPerHour", "batchSeconds", "maxBatch", "timeoutMi
 function target(value: unknown, at: string): TargetConfig {
   const t = obj(value, at);
   const common: CommonTarget = {
-    maxRunsPerHour: num(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
+    maxRunsPerHour: int(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
     batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0),
-    maxBatch: num(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
+    maxBatch: int(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
     timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01),
-    maxAttempts: num(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
+    maxAttempts: int(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
   };
   switch (t.type) {
     case "claude":
       known(t, [...COMMON, "prompt", "cwd", "command", "permissionMode", "allowedTools", "disallowedTools",
-        "model", "mcpConfig", "maxBudgetUsd", "keepSession"], at);
+        "model", "mcpConfig", "maxBudgetUsd", "inheritSettings", "keepSession"], at);
       return {
         ...common, type: "claude",
         prompt: str(t.prompt, `${at}.prompt`),
         cwd: path(t.cwd, `${at}.cwd`),
         command: t.command === undefined ? "claude" : program(t.command, `${at}.command`),
-        permissionMode: permissionMode(t.permissionMode ?? "default", `${at}.permissionMode`),
+        permissionMode: permissionMode(t.permissionMode ?? "dontAsk", `${at}.permissionMode`),
         allowedTools: list(t.allowedTools ?? [], `${at}.allowedTools`),
         disallowedTools: list(t.disallowedTools ?? [], `${at}.disallowedTools`),
         model: optional(t.model, (v) => str(v, `${at}.model`)),
         mcpConfig: optional(t.mcpConfig, (v) => path(v, `${at}.mcpConfig`)),
         maxBudgetUsd: optional(t.maxBudgetUsd, (v) => num(v, `${at}.maxBudgetUsd`, 0.01)),
+        inheritSettings: bool(t.inheritSettings ?? false, `${at}.inheritSettings`),
         keepSession: bool(t.keepSession ?? true, `${at}.keepSession`),
       };
     case "command":
@@ -183,6 +195,10 @@ function str(v: unknown, at: string): string {
 }
 function num(v: unknown, at: string, min: number): number {
   if (typeof v !== "number" || !Number.isFinite(v) || v < min) fail(`${at} must be a number of at least ${min}`);
+  return v as number;
+}
+function int(v: unknown, at: string, min: number): number {
+  if (!Number.isSafeInteger(num(v, at, min))) fail(`${at} must be a whole number`);
   return v as number;
 }
 function bool(v: unknown, at: string): boolean {
@@ -217,6 +233,6 @@ function httpUrl(v: unknown, at: string): string {
 function permissionMode(v: unknown, at: string): string {
   const mode = str(v, at);
   if (mode === "bypassPermissions") fail(`${at}: bypassPermissions is refused, because events carry text written by other people`);
-  if (!["default", "acceptEdits", "auto", "dontAsk", "plan"].includes(mode)) fail(`${at} "${mode}" is not a permission mode`);
+  if (!["dontAsk", "acceptEdits", "auto"].includes(mode)) fail(`${at} "${mode}" must be dontAsk, acceptEdits or auto`);
   return mode;
 }

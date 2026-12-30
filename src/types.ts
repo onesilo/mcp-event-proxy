@@ -7,7 +7,7 @@ export interface EventOccurrence {
 }
 
 export interface QueuedEvent {
-  /** Subscription id + event id: what makes a repeat recognisable. */
+  /** Our own id for this entry. */
   key: string;
   subscription: string;
   target: string;
@@ -15,7 +15,10 @@ export interface QueuedEvent {
   kind: "event" | "gap";
   event: EventOccurrence;
   queuedAt: string;
+  /** Runs that failed. */
   attempts: number;
+  /** Runs that began, finished or not. */
+  starts: number;
   /** Epoch ms before which this is not tried again. */
   notBefore: number;
   lastError?: string;
@@ -26,6 +29,8 @@ export interface TargetContext {
   /** Agent session to continue, when the target keeps one. */
   sessionId?: string;
   signal: AbortSignal;
+  /** The environment for a program, without the proxy's own secrets. */
+  env?: NodeJS.ProcessEnv;
   /** Where a target notes the program it started. */
   pidFile?: string;
 }

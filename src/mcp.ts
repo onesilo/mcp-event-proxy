@@ -74,9 +74,11 @@ export class McpClient {
     if (events.some((e) => typeof e?.eventId !== "string" || !e.eventId)) {
       throw new McpError("events/poll returned an event without an eventId");
     }
+    // Reading a missing cursor as null would start again from now and lose events.
+    if (typeof r.cursor !== "string" && r.cursor !== null) throw new McpError("events/poll answered without a cursor");
     return {
       events,
-      cursor: typeof r.cursor === "string" ? r.cursor : null,
+      cursor: r.cursor,
       truncated: r.truncated === true,
       hasMore: r.hasMore === true,
       nextPollMs: typeof r.nextPollMs === "number" && r.nextPollMs > 0 ? r.nextPollMs : 30_000,
@@ -88,6 +90,7 @@ export class McpClient {
   ): Promise<Record<string, unknown>> {
     const token = await this.server.token();
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const id = this.nextId++;
     const response = await fetch(this.server.url, {
       method: "POST",
       // A redirect could carry the token to another host.
@@ -102,7 +105,7 @@ export class McpClient {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
-        jsonrpc: "2.0", id: this.nextId++, method,
+        jsonrpc: "2.0", id, method,
         params: {
           ...params,
           _meta: {
@@ -115,7 +118,7 @@ export class McpClient {
     });
     const text = await response.text();
     if (response.status === 401) throw new McpError("the server refused the token (401)", { unauthorized: true });
-    const message = parseBody(text, response.headers.get("content-type") ?? "");
+    const message = parseBody(text, response.headers.get("content-type") ?? "", id);
     if (message?.error) {
       const code = Number(message.error.code) || 0;
       throw new McpError(`${method}: ${message.error.message ?? "error"} (${code})`, { code, final: FINAL_CODES.has(code) });
@@ -126,12 +129,14 @@ export class McpClient {
 }
 
 interface RpcMessage {
+  jsonrpc?: unknown;
   id?: unknown;
   result?: Record<string, unknown>;
   error?: { code?: number; message?: string };
 }
 
-function parseBody(text: string, type: string): RpcMessage | undefined {
+/** The answer to our own request. A stream may carry other messages first. */
+function parseBody(text: string, type: string, id: number): RpcMessage | undefined {
   const bodies = type.includes("text/event-stream")
     ? text.split(/\r?\n\r?\n/).map((block) =>
         block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n"))
@@ -140,7 +145,8 @@ function parseBody(text: string, type: string): RpcMessage | undefined {
     if (!body) continue;
     try {
       const message = JSON.parse(body) as RpcMessage;
-      if (message && (message.result || message.error)) return message;
+      const ours = message?.id === id || (message?.id == null && message?.error);
+      if (message?.jsonrpc === "2.0" && ours && (message.result || message.error)) return message;
     } catch { /* not JSON: handled by the caller */ }
   }
   return undefined;

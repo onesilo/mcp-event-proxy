@@ -1,10 +1,11 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { type Config, defaultConfigPath, loadConfig } from "./config.ts";
+import { acquireLock } from "./lock.ts";
 import { McpClient } from "./mcp.ts";
 import { Proxy } from "./proxy.ts";
-import { State, acquireLock } from "./state.ts";
+import { State } from "./state.ts";
 import { createTarget } from "./targets/index.ts";
 import { readToken } from "./token.ts";
 
@@ -60,7 +61,7 @@ async function main(): Promise<void> {
         console.log(`${s.id} -> ${s.target}: ${known?.stopped ? `STOPPED (${known.stopped})` : known?.lastPollAt ? `last saved ${known.lastPollAt}` : "not polled yet"}`);
       }
       console.log(`waiting: ${data.queue.length}, failed: ${data.dead.length}`);
-      for (const e of data.dead) console.log(`  failed ${e.key} after ${e.attempts} tries: ${e.lastError}`);
+      for (const e of data.dead) console.log(`  failed ${e.subscription} ${e.event.name} (${e.event.eventId}) after ${e.attempts} tries: ${e.lastError}`);
       return;
     }
     case "retry": {
