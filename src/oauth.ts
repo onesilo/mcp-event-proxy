@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { privateDir, readPrivate, saveJson } from "./files.ts";
+import { checkPrivateDir, privateDir, readPrivate, saveJson } from "./files.ts";
 import { tryLock } from "./lock.ts";
 import { McpError } from "./mcp.ts";
 
@@ -17,7 +17,7 @@ import { McpError } from "./mcp.ts";
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Refresh this long before the token ends, so a run that starts now can use it; for short tokens, half way. */
 const REFRESH_AHEAD_MS = 5 * 60_000;
-export const limits = { loginMs: 5 * 60_000, lockMs: 60_000 };
+export const limits = { loginMs: 5 * 60_000, lockMs: 60_000, askMs: 3000 };
 
 interface Client { id: string; secret?: string; redirectUri: string }
 
@@ -32,6 +32,8 @@ interface Credentials {
   tokenEndpoint: string;
   revocationEndpoint?: string;
   client: Client;
+  /** The server no longer knows this client, so the next login registers a new one. */
+  clientRefused?: boolean;
   accessToken: string;
   refreshToken?: string;
   /** Epoch ms after which to get a new token. Missing when the server did not say. */
@@ -46,6 +48,7 @@ export class SignInChangedError extends Error {}
 export class OAuth {
   private readonly name: string;
   private readonly url: string;
+  private readonly stateDir: string;
   private readonly dir: string;
   private readonly file: string;
   /** Changes with every logout. */
@@ -57,6 +60,7 @@ export class OAuth {
     this.name = name;
     this.url = url;
     this.trust = new Trust(url, origins);
+    this.stateDir = stateDir;
     this.dir = join(stateDir, "auth");
     this.file = join(this.dir, `${encodeURIComponent(name)}.json`);
     this.signedOut = join(this.dir, `${encodeURIComponent(name)}.signed-out`);
@@ -90,21 +94,32 @@ export class OAuth {
         grant_type: "refresh_token", refresh_token: now.refreshToken, resource: now.resource,
       });
       if ("error" in answer) {
+        if (["invalid_client", "unauthorized_client"].includes(answer.error)) this.save({ ...now, clientRefused: true });
         if (["invalid_grant", "invalid_client", "unauthorized_client"].includes(answer.error)) {
           throw this.needsLogin("the sign-in has ended");
         }
         throw new McpError(`${this.name}: could not refresh the sign-in (${answer.error})`);
       }
-      this.save({ ...now, ...answer, refreshToken: answer.refreshToken ?? now.refreshToken });
+      this.save({ ...now, ...answer, refreshToken: answer.refreshToken ?? now.refreshToken, clientRefused: undefined });
       return answer.accessToken;
     });
   }
 
+  /**
+   * A token for a program that cannot tell us the server refused it, so ask the
+   * server first. When that gives no answer, the program will find out itself.
+   */
+  async checkedToken(signIn?: string | null): Promise<string> {
+    const token = await this.token(undefined, signIn);
+    const status = await ping(this.url, limits.askMs, token).then((r) => r.status, () => 0);
+    return status === 401 ? this.token(token, signIn) : token;
+  }
+
   async login(show: (url: string) => void): Promise<void> {
     const saved = this.load();
-    const signedOut = readPrivate(this.signedOut);
+    const signedOut = this.read(this.signedOut);
     const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url, this.trust);
-    const known = saved?.issuer === issuer ? saved.client : undefined;
+    const known = saved?.issuer === issuer && !saved.clientRefused ? saved.client : undefined;
 
     // The same client on the same port keeps this sign-in the same connection
     // for the server. If the port is taken, register again.
@@ -139,7 +154,7 @@ export class OAuth {
       };
       const kept = await this.locked(async () => {
         // Somebody signed out, or signed in elsewhere, while the browser was open.
-        if (this.load()?.signIn !== saved?.signIn || readPrivate(this.signedOut) !== signedOut) return false;
+        if (this.load()?.signIn !== saved?.signIn || this.read(this.signedOut) !== signedOut) return false;
         this.save(signedIn);
         return true;
       });
@@ -179,8 +194,15 @@ export class OAuth {
     return new McpError(`${this.name}: ${why}; run "mcp-event-proxy login ${this.name}"`, { unauthorized: true });
   }
 
+  /** Whoever can write to the directories could have put another file there. */
+  private read(file: string): string | undefined {
+    checkPrivateDir(this.stateDir);
+    checkPrivateDir(this.dir);
+    return readPrivate(file);
+  }
+
   private load(sameServer = true): Credentials | undefined {
-    const text = readPrivate(this.file);
+    const text = this.read(this.file);
     if (text === undefined) return undefined;
     const saved = JSON.parse(text) as Credentials;
     if (saved.version !== 1) throw new Error(`${this.file} was written by another version of mcp-event-proxy; sign out and in again`);
@@ -190,6 +212,7 @@ export class OAuth {
   private save(credentials: Credentials): void { saveJson(this.file, credentials); }
 
   private async locked<T>(work: () => Promise<T>): Promise<T> {
+    privateDir(this.stateDir);
     privateDir(this.dir);
     const end = performance.now() + limits.lockMs;
     for (;;) {
@@ -212,15 +235,24 @@ interface Found {
   sendsIssuer: boolean;
 }
 
+/** Only the status and headers matter: a server checks the token before anything else. */
+async function ping(url: string, ms: number, token?: string): Promise<Response> {
+  const response = await fetch(url, {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(ms),
+    headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+  });
+  await response.body?.cancel();
+  return response;
+}
+
 /** Which authorization server speaks for this MCP server, and where its endpoints are. */
 async function discover(serverUrl: string, trust: Trust): Promise<Found> {
   const server = new URL(serverUrl);
-  const probe = await fetch(serverUrl, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-  });
-  await probe.body?.cancel();
+  const probe = await ping(serverUrl, REQUEST_TIMEOUT_MS);
   const challenge = probe.headers.get("www-authenticate") ?? "";
   const param = (name: string) => new RegExp(`(?:^|[\\s,])${name}="([^"]*)"`, "i").exec(challenge)?.[1];
   const hinted = param("resource_metadata");
@@ -349,11 +381,12 @@ async function tokenRequest(url: string, client: Client, form: Record<string, st
   if (typeof body.access_token !== "string" || !body.access_token || String(body.token_type).toLowerCase() !== "bearer") {
     return { error: "no bearer token in the answer" };
   }
+  // A life of zero says nothing useful: refreshing for every request would not help.
   const life = Number(body.expires_in) * 1000;
   return {
     accessToken: body.access_token,
     refreshToken: typeof body.refresh_token === "string" ? body.refresh_token : undefined,
-    refreshAt: body.expires_in !== undefined && Number.isFinite(life) ? Date.now() + Math.max(life - REFRESH_AHEAD_MS, life / 2) : undefined,
+    refreshAt: Number.isFinite(life) && life > 0 ? Date.now() + Math.max(life - REFRESH_AHEAD_MS, life / 2) : undefined,
   };
 }
 
