@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import type { Route } from "./types.ts";
 
 export interface ServerConfig {
   url: string;
@@ -74,6 +75,20 @@ export function targetEnv(config: Config, env: NodeJS.ProcessEnv = process.env):
   return clean;
 }
 
+/** Where each subscription's events come from and go to. Prompts and limits can change freely. */
+export function routes(config: Config): Map<string, Route> {
+  return new Map(config.subscriptions.map((s) => {
+    const t = config.targets[s.target]!;
+    const destination = t.type === "webhook" ? [t.type, t.url]
+      : t.type === "command" ? [t.type, t.cwd, ...t.command] : [t.type, t.cwd];
+    return [s.id, {
+      target: s.target,
+      source: JSON.stringify([config.servers[s.server]!.url, s.event, s.arguments]),
+      destination: JSON.stringify(destination),
+    }];
+  }));
+}
+
 export class ConfigError extends Error {}
 
 export function defaultConfigPath(): string {
@@ -143,9 +158,9 @@ function target(value: unknown, at: string): TargetConfig {
   const t = obj(value, at);
   const common: CommonTarget = {
     maxRunsPerHour: int(t.maxRunsPerHour ?? 20, `${at}.maxRunsPerHour`, 1),
-    batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0),
+    batchSeconds: num(t.batchSeconds ?? 2, `${at}.batchSeconds`, 0, 3600),
     maxBatch: int(t.maxBatch ?? 25, `${at}.maxBatch`, 1),
-    timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01),
+    timeoutMinutes: num(t.timeoutMinutes ?? 60, `${at}.timeoutMinutes`, 0.01, 1440),
     maxAttempts: int(t.maxAttempts ?? 5, `${at}.maxAttempts`, 1),
   };
   switch (t.type) {
@@ -193,8 +208,10 @@ function str(v: unknown, at: string): string {
   if (typeof v !== "string" || !v.trim()) fail(`${at} must be text`);
   return v as string;
 }
-function num(v: unknown, at: string, min: number): number {
-  if (typeof v !== "number" || !Number.isFinite(v) || v < min) fail(`${at} must be a number of at least ${min}`);
+function num(v: unknown, at: string, min: number, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max) {
+    fail(`${at} must be a number of at least ${min}${max < Number.MAX_SAFE_INTEGER ? ` and at most ${max}` : ""}`);
+  }
   return v as number;
 }
 function int(v: unknown, at: string, min: number): number {

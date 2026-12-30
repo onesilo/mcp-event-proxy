@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { EventOccurrence, QueuedEvent } from "./types.ts";
+import type { EventOccurrence, QueuedEvent, Route } from "./types.ts";
 
 const SEEN_LIMIT = 2000;
 
@@ -15,14 +15,23 @@ interface SubscriptionState {
 }
 
 interface Data {
-  version: 1;
+  version: 2;
   subscriptions: Record<string, SubscriptionState>;
   queue: QueuedEvent[];
   dead: QueuedEvent[];
-  sessions: Record<string, string>;
+  sessions: Record<string, { id: string; destination: string }>;
   /** Start times (epoch ms) of recent runs, per target, for the hourly limit. */
   runs: Record<string, number[]>;
 }
+
+/**
+ * A save failed, perhaps after the new file was already in place. What is in
+ * memory may then be older than the disk, so this object must not be used again.
+ */
+export class StorageError extends Error {}
+
+const sameRoute = (a: Route, b: Route | undefined) =>
+  b !== undefined && a.target === b.target && a.source === b.source && a.destination === b.destination;
 
 /**
  * The proxy's memory, in one file.
@@ -33,6 +42,7 @@ interface Data {
  */
 export class State {
   private data: Data;
+  private broken = false;
   private readonly file: string;
 
   constructor(file: string) {
@@ -43,23 +53,20 @@ export class State {
   subscription(id: string, fingerprint: string): SubscriptionState {
     const found = this.data.subscriptions[id];
     if (found && found.fingerprint === fingerprint) return found;
-    this.mutate((d) => {
-      d.subscriptions[id] = { fingerprint, cursor: null, seen: [] };
-      setAside(d, (e) => e.subscription === id, "the subscription's settings changed");
-    });
+    this.mutate((d) => { d.subscriptions[id] = { fingerprint, cursor: null, seen: [] }; });
     return this.data.subscriptions[id]!;
   }
 
-  /** Set aside waiting events that no configured subscription and target would run. */
-  reconcile(targets: Map<string, string>): number {
-    const lost = (e: QueuedEvent) => targets.get(e.subscription) !== e.target;
+  /** Set aside waiting events that came from, or would go to, something else than is configured now. */
+  reconcile(routes: Map<string, Route>): number {
+    const lost = (e: QueuedEvent) => !sameRoute(e, routes.get(e.subscription));
     const count = this.data.queue.filter(lost).length;
-    if (count) this.mutate((d) => setAside(d, lost, "its subscription or target is no longer configured"));
+    if (count) this.mutate((d) => setAside(d, lost, "its subscription or target was changed or removed"));
     return count;
   }
 
   /** Save a poll's answer. Returns how many events were new. */
-  recordPoll(id: string, target: string, poll: {
+  recordPoll(id: string, route: Route, poll: {
     events: EventOccurrence[]; cursor: string | null; truncated: boolean;
   }): number {
     const queuedAt = new Date().toISOString();
@@ -70,7 +77,7 @@ export class State {
       const seen = new Set(sub.seen);
       const push = (kind: QueuedEvent["kind"], event: EventOccurrence) => {
         d.queue.push({
-          key: randomUUID(), subscription: id, target, kind, event,
+          key: randomUUID(), subscription: id, ...route, kind, event,
           queuedAt, attempts: 0, starts: 0, notBefore: 0,
         });
         added++;
@@ -130,19 +137,31 @@ export class State {
     return dead;
   }
 
-  retryDead(): number {
-    const count = this.data.dead.length;
+  /**
+   * Queue failed events again. Those from before a settings change stay set
+   * aside, unless `adopt` says to send them where the subscription goes now.
+   */
+  retryDead(routes: Map<string, Route>, adopt = false): { queued: number; kept: number } {
+    let queued = 0;
     this.mutate((d) => {
-      d.queue.push(...d.dead.map((e) => ({ ...e, attempts: 0, notBefore: 0 })));
-      d.dead = [];
+      d.dead = d.dead.filter((e) => {
+        const route = routes.get(e.subscription);
+        if (!route || (!adopt && !sameRoute(e, route))) return true;
+        d.queue.push({ ...e, ...route, attempts: 0, notBefore: 0 });
+        queued++;
+        return false;
+      });
     });
-    return count;
+    return { queued, kept: this.data.dead.length };
   }
 
-  session(target: string): string | undefined { return this.data.sessions[target]; }
-  setSession(target: string, id: string | undefined): void {
-    if (this.data.sessions[target] === id) return;
-    this.mutate((d) => { if (id) d.sessions[target] = id; else delete d.sessions[target]; });
+  session(target: string, destination: string): string | undefined {
+    const saved = this.data.sessions[target];
+    return saved?.destination === destination ? saved.id : undefined;
+  }
+  setSession(target: string, destination: string, id: string): void {
+    if (this.session(target, destination) === id) return;
+    this.mutate((d) => { d.sessions[target] = { id, destination }; });
   }
 
   startRun(target: string, keys: string[], now: number): void {
@@ -162,10 +181,16 @@ export class State {
   snapshot(): Readonly<Data> { return this.data; }
 
   private mutate(change: (d: Data) => void, persist = true): void {
-    // Change a copy, so a failed write leaves memory and disk agreeing.
+    if (this.broken) throw new StorageError("the state could not be saved earlier");
     const next = structuredClone(this.data);
     change(next);
-    if (persist) save(this.file, next);
+    if (persist) {
+      try { save(this.file, next); }
+      catch (err) {
+        this.broken = true;
+        throw new StorageError(`the state could not be saved: ${(err as Error).message}`);
+      }
+    }
     this.data = next;
   }
 }
@@ -181,10 +206,11 @@ function load(file: string): Data {
     text = readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    return { version: 1, subscriptions: {}, queue: [], dead: [], sessions: {}, runs: {} };
+    return { version: 2, subscriptions: {}, queue: [], dead: [], sessions: {}, runs: {} };
   }
   const data = JSON.parse(text) as Data;
-  if (data.version !== 1) throw new Error(`${file} was written by a different version of mcp-event-proxy`);
+  // Version 1 was only ever a prototype, and its event ids could collide.
+  if (data.version !== 2) throw new Error(`${file} was written by another version of mcp-event-proxy; move it away to start again`);
   return data;
 }
 

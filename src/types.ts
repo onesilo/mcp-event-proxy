@@ -6,11 +6,19 @@ export interface EventOccurrence {
   data?: unknown;
 }
 
-export interface QueuedEvent {
+/** Where a subscription's events come from and go to, as configured now. */
+export interface Route {
+  target: string;
+  /** The server, event and arguments. */
+  source: string;
+  /** What the target name stands for: a program and folder, or a URL. */
+  destination: string;
+}
+
+export interface QueuedEvent extends Route {
   /** Our own id for this entry. */
   key: string;
   subscription: string;
-  target: string;
   /** `gap`: the server said it skipped events, so the agent should catch up. */
   kind: "event" | "gap";
   event: EventOccurrence;

@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import { parseConfig } from "../src/config.ts";
 import { McpClient } from "../src/mcp.ts";
 import { Proxy } from "../src/proxy.ts";
-import { State } from "../src/state.ts";
+import { State, StorageError } from "../src/state.ts";
 import type { QueuedEvent, TargetContext, TargetResult } from "../src/types.ts";
 import { fakeServer, feed, type Reply, type Rpc, tempDir, until } from "./helpers.ts";
 
@@ -151,4 +151,13 @@ test("when one loop fails for good, the others stop before run() gives up", asyn
   await failed;
   assert.equal(stopped, true);
   const n = polls; await new Promise((r) => setTimeout(r, 50)); assert.equal(polls, n);
+});
+
+test("a failed save while polling stops the proxy instead of going on with old state", async (t) => {
+  const f = feed(); const dir = tempDir(t); const server = await fakeServer(t, f.answer);
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url } }, targets: { a: { type: "command", command: ["true"] } }, subscriptions: [{ id: "sub", server: "s", event: "thing.changed", target: "a" }] });
+  const state = new State(join(dir, "state.json"));
+  state.recordPoll = () => { throw new StorageError("fsync failed"); };
+  await assert.rejects(new Proxy({ config, state, client: () => new McpClient({ url: server.url, token: async () => undefined }), target: () => ({ run: async () => ({}) }), log() {}, minPollMs: 1, retryBaseMs: 1 }).run(new AbortController().signal), /fsync failed/);
+  assert.equal(server.calls.length, 1);
 });

@@ -13,7 +13,15 @@ export interface ProcessResult { code: number | null; stdout: string; stderr: st
 export class StillRunningError extends Error {}
 
 /**
- * Run a program with no shell. Input goes to stdin, never into arguments.
+ * Waits for a line on stdin, then becomes the program. The script is fixed and
+ * the program and its arguments are passed as parameters, so the shell never
+ * interprets them. If the proxy dies before it has noted the process, the line
+ * never comes and the program never starts.
+ */
+const GATE = 'read -r go && [ "$go" = go ] && exec "$@"';
+
+/**
+ * Run a program. Input goes to stdin, never into arguments.
  *
  * It gets its own process group. The run is over only when that whole group is
  * gone, so nothing it started in the background outlives it.
@@ -22,7 +30,7 @@ export async function runProcess(command: string, args: string[], opts: {
   cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv;
 }): Promise<ProcessResult> {
   if (opts.signal.aborted) throw abortReason(opts.signal);
-  const child = spawn(command, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: "pipe", detached: true });
+  const child = spawn("/bin/sh", ["-c", GATE, "gate", command, ...args], { cwd: opts.cwd, env: opts.env ?? process.env, stdio: "pipe", detached: true });
   const out = { stdout: "", stderr: "" };
   for (const name of ["stdout", "stderr"] as const) {
     child[name].setEncoding("utf8");
@@ -42,19 +50,21 @@ export async function runProcess(command: string, args: string[], opts: {
   let stop = () => { /* replaced below */ };
   const aborted = new Promise<"aborted">((r) => { stop = () => r("aborted"); });
   opts.signal.addEventListener("abort", stop, { once: true });
+  // Once the group is gone its number can be given to others: never signal it again.
+  let gone = false;
   try {
-    // Written before the input is sent: a program we lost track of got no work.
     if (opts.pidFile) recordProcess(opts.pidFile, pid);
-    child.stdin.end(opts.input);
+    child.stdin.end(`go\n${opts.input}`);
     const result = await Promise.race([exited, aborted]);
     await stopGroup(pid);
+    gone = true;
     if (opts.pidFile) rmSync(opts.pidFile, { force: true });
     if (result === "aborted" || opts.signal.aborted) throw abortReason(opts.signal);
     if ("error" in result) throw result.error;
     await closed;
     return { code: result.code, ...out };
   } catch (err) {
-    if (!(err instanceof StillRunningError)) await stopGroup(pid);
+    if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid);
     throw err;
   } finally {
     opts.signal.removeEventListener("abort", stop);
@@ -104,17 +114,24 @@ export async function stopLeftover(file: string): Promise<boolean> {
   try { text = readFileSync(file, "utf8"); }
   catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; }
   let saved: { pid?: unknown; startedAt?: unknown; savedAt?: unknown } = {};
-  // An unreadable note was cut off while being written, before any input was sent.
+  // An unreadable note was cut off while being written, before the program started.
   try { saved = JSON.parse(text); } catch { /* handled as no process */ }
   const { pid } = saved;
   let found = false;
   const beforeBoot = typeof saved.savedAt === "number" && saved.savedAt < Date.now() - uptime() * 1000 - 5000;
   if (typeof pid === "number" && Number.isInteger(pid) && pid > 1 && !beforeBoot && groupAlive(pid)) {
-    const now = startedAt(pid);
-    // A number is not given out again while its group lives. So a leader that
-    // is gone, or that started when ours did, means the group is ours.
-    if (now === "" || now === saved.startedAt) { await stopGroup(pid); found = true; }
-    else if (!saved.startedAt) throw new StillRunningError(`cannot tell whether process ${pid} is a leftover run; check it, then delete ${file}`);
+    let now = startedAt(pid);
+    // The leader is gone but its group is not. That may be what is left of our
+    // run, or a later group that was given the same number. Wait for it to end,
+    // but never stop something we cannot identify.
+    for (const end = Date.now() + limits.termMs; now === "" && groupAlive(pid) && Date.now() < end;) {
+      await new Promise((r) => setTimeout(r, 50));
+      now = startedAt(pid);
+    }
+    if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
+    else if ((now === "" || !saved.startedAt) && groupAlive(pid)) {
+      throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
+    }
   }
   rmSync(file, { force: true });
   return found;

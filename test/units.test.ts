@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { ConfigError, parseConfig, targetEnv, type ClaudeTargetConfig } from "../src/config.ts";
+import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig } from "../src/config.ts";
 import { McpClient } from "../src/mcp.ts";
 import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
-import { State } from "../src/state.ts";
+import { State, StorageError } from "../src/state.ts";
 import { limits, stopLeftover } from "../src/targets/process.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
 import { fakeServer, feed, script, tempDir, until } from "./helpers.ts";
 
 const event = (data: unknown = {}, attempts = 0): QueuedEvent => ({
-  key: "s:e", subscription: "s", target: "t", kind: "event", event: { eventId: "e", name: "n", data }, queuedAt: "", attempts, starts: 0, notBefore: 0,
+  key: "s:e", subscription: "s", target: "t", kind: "event", event: { eventId: "e", name: "n", data }, queuedAt: "", attempts, starts: 0, notBefore: 0, source: "", destination: "",
 });
 const signal = new AbortController().signal;
+const ev = (eventId: string) => ({ eventId, name: "n" });
 
 function claude(command: string, cwd: string, extra: object = {}): ClaudeTargetConfig {
   return parseConfig({
@@ -36,7 +37,7 @@ test("instructions and event text are kept apart, and an event cannot close its 
 
 test("claude gets the events on stdin and continues its session", async (t) => {
   const dir = tempDir(t);
-  const bin = script(dir, "claude", `const fs=require("fs");fs.writeFileSync(${JSON.stringify(join(dir, "call.json"))},JSON.stringify({args:process.argv.slice(2),input:fs.readFileSync(0,"utf8")}));console.log(JSON.stringify({session_id:"new",is_error:false,result:"ok"}))`);
+  const bin = script(dir, "claude", `const fs=require("fs");fs.writeFileSync(${JSON.stringify(join(dir, "call.json"))},JSON.stringify({args:process.argv.slice(2),input:fs.readFileSync(0,"utf8")}));console.log(JSON.stringify({type:"result",subtype:"success",session_id:"new",is_error:false,result:"ok"}))`);
   const result = await createTarget(claude(bin, dir, { allowedTools: ["Read", "mcp__onesilo__*"], })).run([event({ secretWord: "banana" })], { target: "c", sessionId: "old", signal });
   assert.equal(result.sessionId, "new");
   const call = JSON.parse(readFileSync(join(dir, "call.json"), "utf8"));
@@ -54,10 +55,14 @@ test("claude gets the events on stdin and continues its session", async (t) => {
 
 test("a deleted session starts a new one; an error result is a failure even with exit code 0", async (t) => {
   const dir = tempDir(t);
-  const gone = script(dir, "gone", `if(process.argv.includes("--resume")){console.error("No conversation found with session ID: old");process.exit(1)}console.log(JSON.stringify({session_id:"fresh",is_error:false}))`);
+  const gone = script(dir, "gone", `if(process.argv.includes("--resume")){console.error("No conversation found with session ID: old");process.exit(1)}console.log(JSON.stringify({type:"result",subtype:"success",session_id:"fresh",is_error:false}))`);
   assert.equal((await createTarget(claude(gone, dir)).run([event()], { target: "c", sessionId: "old", signal })).sessionId, "fresh");
-  const bad = script(dir, "bad", `console.log(JSON.stringify({session_id:"x",is_error:true,result:"usage limit reached"}))`);
+  const bad = script(dir, "bad", `console.log(JSON.stringify({type:"result",subtype:"success",session_id:"x",is_error:true,result:"usage limit reached"}))`);
   await assert.rejects(createTarget(claude(bad, dir)).run([event()], { target: "c", signal }), /usage limit reached/);
+  for (const answer of ["{}", "[]", "1", `{"type":"result","subtype":"error_max_turns","is_error":false,"session_id":"x"}`]) {
+    const odd = script(dir, "odd", `console.log(${JSON.stringify(answer)})`);
+    await assert.rejects(createTarget(claude(odd, dir)).run([event()], { target: "c", signal }), /claude stopped/, answer);
+  }
 });
 
 test("a run that did something is not repeated as a missing session", async (t) => {
@@ -86,28 +91,34 @@ test("a run is over only when a child that ignores SIGTERM is gone too", async (
   stop.abort(); await assert.rejects(run); assert.equal(alive(first), false);
 
   const finished = tempDir(t);
-  await createTarget(claude(stubborn(finished, `console.log("{}");process.exit(0)`), finished)).run([event()], { target: "c", signal });
+  await createTarget(claude(stubborn(finished, `console.log(${JSON.stringify(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "x" }))});process.exit(0)`), finished)).run([event()], { target: "c", signal });
   assert.equal(alive(await childPid(finished)), false);
 });
 
-test("a leftover child is stopped even when its parent is already gone", async (t) => {
+test("a leftover run is stopped only when it is certain that it is ours", async (t) => {
   limits.termMs = 200; t.after(() => { limits.termMs = 10_000; });
   const dir = tempDir(t); const pidFile = join(dir, "c.pid");
+  const note = (pid: number, startedAt: string) => writeFileSync(pidFile, JSON.stringify({ pid, startedAt, savedAt: Date.now() }));
+  // The parent is gone and only its child is left: that could be anyone's group.
   const parent = spawn(stubborn(dir, "process.exit(0)"), [], { detached: true, stdio: "ignore" });
   const exited = new Promise((r) => parent.once("exit", r));
-  const child = await childPid(dir); await exited;
-  writeFileSync(pidFile, JSON.stringify({ pid: parent.pid, startedAt: "some time", savedAt: Date.now() }));
-  assert.equal(alive(child), true);
-  assert.equal(await stopLeftover(pidFile), true);
-  assert.equal(alive(child), false);
-  assert.equal(existsSync(pidFile), false);
+  const child = await childPid(dir); t.after(() => { try { process.kill(child, "SIGKILL"); } catch { /* gone */ } }); await exited;
+  note(parent.pid!, "some time");
+  await assert.rejects(stopLeftover(pidFile), /may be left over/);
+  assert.equal(alive(child), true); assert.equal(existsSync(pidFile), true);
+  // Another program that was given the same number is left alone.
+  const other = spawn("/bin/sleep", ["30"], { detached: true, stdio: "ignore" }); t.after(() => other.kill("SIGKILL"));
+  note(other.pid!, "Mon Jan  1 00:00:00 2024");
+  assert.equal(await stopLeftover(pidFile), false);
+  assert.equal(alive(other.pid!), true); assert.equal(existsSync(pidFile), false);
 });
 
-test("a run whose process cannot be recorded is stopped, not lost track of", async (t) => {
-  const dir = tempDir(t); const pid = join(dir, "pid");
-  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(pid)},String(process.pid));setInterval(()=>{},1000)`);
+test("a program whose process cannot be noted never starts", async (t) => {
+  const dir = tempDir(t); const ran = join(dir, "ran");
+  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
   await assert.rejects(createTarget(claude(bin, dir)).run([event()], { target: "c", signal, pidFile: join(dir, "missing", "c.pid") }), /ENOENT/);
-  if (existsSync(pid)) assert.equal(alive(Number(readFileSync(pid, "utf8"))), false);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(existsSync(ran), false, "it never started");
 });
 
 test("a program we start does not get the proxy's own credentials", async (t) => {
@@ -167,43 +178,68 @@ test("config refuses unsafe or misspelled settings", () => {
     [base(ok, "http://x.test/mcp"), /must use https/],
     [base({ ...ok, cwd: "relative" }), /full path/],
     [base({ ...ok, maxRunsPerHour: 1.5 }), /whole number/],
+    [base({ ...ok, timeoutMinutes: 1e9 }), /at most 1440/],
     [{ ...base(ok), subscriptions: [{ id: "a", server: "constructor", event: "n", target: "c" }] }, /not in servers/],
   ] as const) assert.throws(() => parseConfig(bad), (e: Error) => e instanceof ConfigError && why.test(e.message));
 });
 
-const ev = (eventId: string) => ({ eventId, name: "n" });
+const to = (target = "t", source = "x", destination = "d") => ({ target, source, destination });
 
-test("changed settings start a new cursor and set the old events aside", (t) => {
-  const file = join(tempDir(t), "state.json"); const state = new State(file);
-  state.subscription("s", "one"); state.recordPoll("s", "t", { events: [ev("e")], cursor: "9", truncated: false });
-  assert.equal(new State(file).subscription("s", "one").cursor, "9");
+test("events from before a change of source or destination wait for a decision", (t) => {
+  const file = join(tempDir(t), "state.json");
+  for (const now of [to("t", "new"), to("t", "x", "elsewhere"), to("other")]) {
+    const state = new State(file);
+    state.subscription("s", "x"); state.recordPoll("s", to(), { events: [ev(`${now.source}${now.destination}${now.target}`)], cursor: "9", truncated: false });
+    state.setSession("t", "d", "sess"); assert.equal(state.session("t", "elsewhere"), undefined);
+    const routes = new Map([["s", now]]);
+    assert.equal(state.reconcile(routes), 1);
+    assert.deepEqual(state.retryDead(routes), { queued: 0, kept: 1 });
+    assert.deepEqual(state.retryDead(routes, true), { queued: 1, kept: 0 });
+    assert.equal(state.reconcile(routes), 0);
+    const e = state.snapshot().queue[0]!; assert.deepEqual([e.source, e.destination, e.target], [now.source, now.destination, now.target]);
+    state.complete([e.key]);
+  }
+  const state = new State(file); assert.equal(state.subscription("s", "x").cursor, "9");
   assert.equal(state.subscription("s", "two").cursor, null);
-  assert.deepEqual([state.snapshot().queue.length, state.snapshot().dead.length], [0, 1]);
-  assert.equal(state.retryDead(), 1);
-  assert.equal(state.reconcile(new Map([["s", "other"]])), 1);
-  assert.equal(state.snapshot().dead.length, 1);
+});
+
+test("only what an event's place depends on counts as a change", () => {
+  const config = (extra: object) => parseConfig({ servers: { s: { url: "https://x.test/mcp" } }, targets: { c: { type: "claude", prompt: "p", cwd: "/tmp", ...extra } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  assert.deepEqual(routes(config({ prompt: "other", maxRunsPerHour: 3 })), routes(config({})));
+  assert.notDeepEqual(routes(config({ cwd: "/usr" })), routes(config({})));
+});
+
+test("after a failed save the state refuses to go on, and an old file is not loaded", (t) => {
+  const dir = join(tempDir(t), "state"); const file = join(dir, "state.json"); const state = new State(file);
+  state.subscription("s", "x");
+  chmodSync(dir, 0o500);
+  assert.throws(() => state.subscription("s2", "x"), StorageError);
+  chmodSync(dir, 0o700);
+  assert.throws(() => state.subscription("s2", "x"), StorageError);
+  assert.equal(new State(file).subscription("s2", "x").cursor, null);
+  writeFileSync(file, JSON.stringify({ version: 1 })); assert.throws(() => new State(file), /another version/);
 });
 
 test("ids that look alike are different events, and no failed event is dropped", (t) => {
   const file = join(tempDir(t), "state.json"); const state = new State(file);
   state.subscription("a:b", "x"); state.subscription("a", "x");
-  state.recordPoll("a:b", "t", { events: [ev("c")], cursor: "1", truncated: false });
-  state.recordPoll("a", "t", { events: [ev("b:c")], cursor: "1", truncated: false });
+  state.recordPoll("a:b", to(), { events: [ev("c")], cursor: "1", truncated: false });
+  state.recordPoll("a", to(), { events: [ev("b:c")], cursor: "1", truncated: false });
   state.complete([state.snapshot().queue[0]!.key]);
   assert.deepEqual(state.snapshot().queue.map((e) => e.subscription), ["a"]);
-  state.recordPoll("a", "t", { events: Array.from({ length: 300 }, (_, i) => ev(`n${i}`)), cursor: "2", truncated: false });
+  state.recordPoll("a", to(), { events: Array.from({ length: 300 }, (_, i) => ev(`n${i}`)), cursor: "2", truncated: false });
   state.fail(state.snapshot().queue.map((e) => e.key), "no", () => null);
   assert.equal(new State(file).snapshot().dead.length, 301);
 });
 
 test("a gap and a started run survive a crash", (t) => {
   const file = join(tempDir(t), "state.json"); const state = new State(file);
-  state.subscription("s", "x"); state.recordPoll("s", "t", { events: [], cursor: "1", truncated: false });
-  state.recordPoll("s", "t", { events: [], cursor: "1", truncated: true });
+  state.subscription("s", "x"); state.recordPoll("s", to(), { events: [], cursor: "1", truncated: false });
+  state.recordPoll("s", to(), { events: [], cursor: "1", truncated: true });
   const [gap] = new State(file).snapshot().queue; assert.equal(gap!.kind, "gap");
   state.startRun("t", [gap!.key], Date.now());
   assert.equal(new State(file).snapshot().queue[0]!.starts, 1);
-  state.recordPoll("s", "t", { events: [], cursor: null, truncated: false });
+  state.recordPoll("s", to(), { events: [], cursor: null, truncated: false });
   assert.equal(state.snapshot().queue.length, 2, "losing the cursor is a gap");
 });
 

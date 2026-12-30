@@ -3,7 +3,7 @@ import { buildPrompt } from "../prompt.ts";
 import type { QueuedEvent, Target, TargetContext, TargetResult } from "../types.ts";
 import { runProcess } from "./process.ts";
 
-interface ClaudeOutput { session_id?: string; is_error?: boolean; subtype?: string; result?: string }
+interface ClaudeOutput { type?: string; session_id?: string; is_error?: boolean; subtype?: string; result?: string }
 type Attempt = { result: TargetResult } | { error: string; noSession: boolean };
 
 /** Runs `claude -p` and continues one session, separate from any you have open. */
@@ -28,10 +28,11 @@ export class ClaudeTarget implements Target {
       { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env });
     let output: ClaudeOutput | undefined;
     try { output = JSON.parse(run.stdout) as ClaudeOutput; } catch { /* reported below */ }
-    if (run.code === 0 && output && output.is_error !== true) {
+    // Anything but the full success answer means the events are tried again.
+    if (run.code === 0 && output?.type === "result" && output.subtype === "success" && output.is_error === false && output.session_id) {
       return { result: { sessionId: c.keepSession ? output.session_id : undefined, summary: output.result } };
     }
-    const detail = output?.result ?? output?.subtype ?? (run.stderr.trim() || run.stdout.trim());
+    const detail = output?.result || output?.subtype || (run.stderr.trim() || run.stdout.trim());
     return {
       error: `claude stopped with code ${run.code}: ${detail.slice(-400) || "no output"}`,
       noSession: !output && run.stdout.trim() === "" && run.stderr.trim() === `No conversation found with session ID: ${resume}`,

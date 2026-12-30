@@ -1,7 +1,7 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { type Config, defaultConfigPath, loadConfig } from "./config.ts";
+import { type Config, defaultConfigPath, loadConfig, routes } from "./config.ts";
 import { acquireLock } from "./lock.ts";
 import { McpClient } from "./mcp.ts";
 import { Proxy } from "./proxy.ts";
@@ -15,6 +15,7 @@ const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
   mcp-event-proxy events <server>  list the events a server offers
   mcp-event-proxy status           show subscriptions, waiting and failed events
   mcp-event-proxy retry            queue the failed events again (stop "run" first)
+                                   --adopt includes those from before a settings change
 
   --config <file>   default: ${defaultConfigPath()}
 `;
@@ -22,7 +23,7 @@ const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 async function main(): Promise<void> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { config: { type: "string" }, help: { type: "boolean", short: "h" } },
+    options: { config: { type: "string" }, adopt: { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   const [command, argument] = positionals;
   if (values.help || !command) { process.stdout.write(HELP); return; }
@@ -66,7 +67,10 @@ async function main(): Promise<void> {
     }
     case "retry": {
       const release = acquireLock(config.stateDir);
-      try { console.log(`queued again: ${new State(stateFile).retryDead()}`); } finally { release(); }
+      try {
+        const { queued, kept } = new State(stateFile).retryDead(routes(config), values.adopt);
+        console.log(`queued again: ${queued}${kept ? `, kept aside because the settings changed: ${kept}` : ""}`);
+      } finally { release(); }
       return;
     }
     default: throw new Error(`unknown command "${command}"\n\n${HELP}`);
