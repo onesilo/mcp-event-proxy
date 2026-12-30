@@ -17,10 +17,15 @@ export function withSignIns(env: NodeJS.ProcessEnv, signIns: Map<string, string 
   return { ...env, [SIGN_INS]: JSON.stringify(Object.fromEntries(signIns)) };
 }
 
-/** Undefined outside a run: then any sign-in will do. */
+/**
+ * Undefined outside a run: then any sign-in will do. A run gets only what it
+ * began with, also when somebody adds a server to the config meanwhile.
+ */
 export function signInOfRun(name: string, env: NodeJS.ProcessEnv = process.env): string | null | undefined {
-  const all = env[SIGN_INS] === undefined ? {} : JSON.parse(env[SIGN_INS]) as Record<string, string | null>;
-  return Object.hasOwn(all, name) ? all[name] : undefined;
+  if (env[SIGN_INS] === undefined) return undefined;
+  const all = JSON.parse(env[SIGN_INS]) as Record<string, string | null>;
+  if (!Object.hasOwn(all, name)) throw new Error(`this run began without a sign-in for ${name}; start the proxy again to use it`);
+  return all[name];
 }
 
 /**

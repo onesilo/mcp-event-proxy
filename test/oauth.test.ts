@@ -318,10 +318,10 @@ test("a new sign-in is noticed when every subscription has stopped or waits for 
 });
 
 /** Run a real `headers s`, as Claude Code does. */
-function headersCommand(s: Auth, dir: string) {
+function headersCommand(s: Auth, dir: string, signIns?: object, server: object = { auth: "oauth" }) {
   const path = join(dir, "config.json");
-  writeFileSync(path, JSON.stringify({ stateDir: dir, servers: { s: { url: `${s.origin}/mcp`, auth: "oauth" } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] }));
-  const cli = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "headers", "s", "--config", path]);
+  writeFileSync(path, JSON.stringify({ stateDir: dir, servers: { s: { url: `${s.origin}/mcp`, ...server } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] }));
+  const cli = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "headers", "s", "--config", path], { env: { ...process.env, ...(signIns ? { MCP_EVENT_PROXY_SIGN_INS: JSON.stringify(signIns) } : {}) } });
   let out = ""; cli.stdout.on("data", (d) => { out += d; });
   return { cli, done: new Promise<string>((r) => cli.once("close", () => r(out))) };
 }
@@ -363,6 +363,7 @@ test("a sign-in only the agent uses counts for its conversation and its runs", a
   const dir = tempDir(t); let id = "one";
   const at = (v: string) => routes(two(dir, "https://y.test/mcp", "claude"), () => v).get("a")!;
   assert.notEqual(at("one").destination, at("two").destination); assert.equal(at("one").source, at("two").source);
+  const command = (v: string) => routes(two(dir, "https://y.test/mcp", "command"), () => v).get("a")!.destination; assert.notEqual(command("one"), command("two"));
   const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
   const config = two(dir, server.url, "command"); const state = new State(join(dir, "state.json"));
   const proxy = new Proxy({ config, state, signIn: (n) => n === "other" ? id : undefined, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => ({ run: async () => { id = "two"; return {}; } }), log() {}, signInCheckMs: 3_600_000 });
@@ -380,4 +381,20 @@ test("adopting also takes events that were still waiting", (t) => {
   const state = new State(join(dir, "state.json")); const before = routes(config, () => "one"); const after = routes(config, () => "two");
   state.subscription("a", before.get("a")!.source); state.recordPoll("a", before.get("a")!, { events: [{ eventId: "e", name: "n" }], cursor: "c", truncated: false });
   assert.deepEqual(state.retryDead(after, true), { queued: 1, kept: 0 }); assert.equal(state.reconcile(after), 0); assert.equal(state.snapshot().queue.length, 1);
+});
+
+test("a run gets no other access when the config changes under it", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); await oauth.login(browser(s));
+  const run = { s: oauth.signIn() };
+  assert.equal(await headersCommand(s, dir, run).done, '{"Authorization":"Bearer access-1"}\n');
+  assert.equal(await headersCommand(s, dir, {}).done, "", "a server added since");
+  assert.equal(await headersCommand(s, dir, run, { tokenCommand: ["echo", "other"] }).done, "", "another way to sign in");
+});
+
+test("a sign-in that changes while headers asks the server is not handed out", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); await oauth.login(browser(s));
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  let change = {}; globalThis.fetch = async (...args) => { const r = await real(...args); await edit(dir, change); return r; };
+  change = { accessToken: "renewed" }; assert.equal(await oauth.checkedToken(), "renewed");
+  await edit(dir, { accessToken: "access-1" }); change = { signIn: "other" }; await assert.rejects(oauth.checkedToken(), SignInChangedError);
 });
