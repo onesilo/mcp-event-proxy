@@ -32,7 +32,7 @@ export function privateDir(dir: string): void {
 /** Read a file of secrets. Undefined when there is none; an error when others could have read or written it. */
 export function readPrivate(file: string): string | undefined {
   let fd: number;
-  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw err; }
   try {
     const st = fstatSync(fd);
@@ -41,4 +41,18 @@ export function readPrivate(file: string): string | undefined {
     }
     return readFileSync(fd, "utf8");
   } finally { closeSync(fd); }
+}
+
+/**
+ * Make an empty file for SQLite, and refuse one that is not ours alone. An
+ * existing file is looked at but not opened: closing it again would let go of
+ * a lock that this process already holds on it.
+ */
+export function privateLockFile(file: string): void {
+  try { closeSync(openSync(file, "wx", 0o600)); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+  const st = lstatSync(file);
+  if (!st.isFile() || st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) {
+    throw new Error(`${file} must be a file that is yours alone (chmod 600)`);
+  }
 }

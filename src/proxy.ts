@@ -74,7 +74,7 @@ export class Proxy {
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
-        if (err instanceof StorageError) throw err;
+        if (err instanceof StorageError || err instanceof StillRunningError) throw err;
         if (signal.aborted) return;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
