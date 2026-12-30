@@ -7,6 +7,7 @@ import {
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import type { Config } from "./config.ts";
+import { removeFile, syncDir } from "./files.ts";
 import { tryLock } from "./lock.ts";
 import { parseConfig, routes } from "./config.ts";
 import type { Route } from "./types.ts";
@@ -153,6 +154,7 @@ function writePrivate(file: string, body: string, uid: number): void {
     closeSync(fd);
     fd = undefined;
     renameSync(tmp, file);
+    syncDir(dirname(file));
   } finally {
     if (fd !== undefined) closeSync(fd);
     rmSync(tmp, { force: true });
@@ -417,8 +419,9 @@ function uninstall(e: ServiceEnvironment): boolean {
   ownedFile(p.manifest, e.uid);
   if (optionalStat(p.plist)) ownedFile(p.plist, e.uid);
   bootout(e);
-  rmSync(p.plist, { force: true });
-  rmSync(p.manifest, { force: true });
+  // The job's file first, and for good: after a power cut it must not load again.
+  removeFile(p.plist);
+  removeFile(p.manifest);
   return true; // logs and event state are retained
 }
 

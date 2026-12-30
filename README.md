@@ -109,7 +109,7 @@ With `"auth": "oauth"`, run `login` once per server. The proxy finds the server'
 
 The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. The agent a `claude` or `command` target starts can use every sign-in in the config, so a new one for any of these servers sets the target's waiting events aside, and Claude begins a new conversation. A running proxy stops within seconds when a sign-in changes and needs a new start.
 
-Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead.
+Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead. It runs in the folder you start the proxy or install the service from, so use absolute paths in it. The proxy cannot tell when such a command starts to print another account's token.
 
 Your agent often needs the same server, for example to read the message an event is about. If the server tells its apps apart, give the agent the proxy's sign-in (`headers` prints the token itself, so do not log it): then a mention of that app wakes it, and what it writes itself does not. For Claude Code, set the target's `mcpConfig` to a file like this:
 
