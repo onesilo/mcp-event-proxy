@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  configuredService, createManifest, installService, notificationArguments,
+  configuredService, createManifest, installService, launchctlTimeout, notificationArguments,
   paths, readManifest, serviceEnvironment, serviceStatus, uninstallService, type ServiceEnvironment,
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
@@ -74,6 +74,9 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   assert.ok(spec.includes("<key>RunAtLoad</key><true/>"));
   assert.ok(spec.includes("<key>KeepAlive</key><true/>"));
   assert.ok(spec.includes("<key>ThrottleInterval</key><integer>30</integer>"));
+  assert.ok(spec.includes("<key>ExitTimeOut</key><integer>60</integer>"));
+  assert.ok(launchctlTimeout(["bootout"]) > 60_000);
+  assert.equal(launchctlTimeout(["print"]), 20_000);
   assert.ok(!spec.includes("TOKEN-MUST-NOT-COPY") && !spec.includes("SECRET-ARGUMENT"));
   const raw = readFileSync(p.manifest, "utf8");
   assert.ok(!raw.includes("TOKEN-MUST-NOT-COPY") && !raw.includes("SECRET-ARGUMENT"));
@@ -129,6 +132,87 @@ test("service refuses unsafe config, root and unmanaged agents; changes require 
   assert.throws(() => createManifest(file, e), /could not be resolved/);
 });
 
+test("service pins stable executable symlinks, validates upgrades and picks only the active Node", (t) => {
+  const f = fixture(t);
+  if (!f) return;
+  const { e, file, home, tool } = f;
+  // Use separate fake versioned programs; never touch the actual Node binary.
+  const first = join(home, "agent-v1"), second = join(home, "agent-v2");
+  writeFileSync(first, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  writeFileSync(second, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  rmSync(tool); symlinkSync(first, tool);
+  const otherBin = join(home, "other-bin"); mkdirSync(otherBin);
+  symlinkSync(first, join(otherBin, "node"));
+  const stableNode = join(dirname(tool), "node");
+  symlinkSync(realpathSync(process.execPath), stableNode);
+  e.path = otherBin + ":" + e.path;
+  const manifest = createManifest(file, e);
+  assert.equal(manifest.node, stableNode);
+  assert.equal(createManifest(file, { ...e, path: otherBin + ":" + dirname(process.execPath) + ":" + dirname(tool) }).node, process.execPath);
+  assert.ok(manifest.pins.every((pin) => pin.executable === tool));
+  rmSync(tool); symlinkSync(second, tool); rmSync(first);
+  const { config } = configuredService(manifest, { ...e, path: "" });
+  assert.equal(config.targets.a?.type === "command" && config.targets.a.command[0], tool);
+  assert.equal(config.servers.s?.tokenCommand?.[0], tool);
+  chmodSync(second, 0o600);
+  assert.throws(() => configuredService(manifest, e), /EACCES|permission denied/i);
+});
+
+test("install waits for launchd to unload, and refuses replacing files on a stuck or uncertain job", (t) => {
+  const f = fixture(t);
+  if (!f) return;
+  const { e, file, home, config, writeConfig } = f;
+  const p = paths(home);
+  assert.equal(installService(file, e).changed, true);
+  const actualLaunchctl = e.launchctl;
+  let checksRemaining = 3, waits = 0, bootedOut = false, neverStops = false, unknown = false;
+  e.wait = (ms) => { assert.equal(ms, 250); waits++; };
+  e.launchctl = (args) => {
+    if (args[0] === "bootout") { bootedOut = true; return actualLaunchctl(args); }
+    if (args[0] === "print" && args[1]?.endsWith("/com.onesilo.mcp-event-proxy") && bootedOut) {
+      if (unknown) return { ok: false, stdout: "", uncertain: true };
+      if (neverStops || checksRemaining-- > 0) return { ok: true, stdout: "state = stopping" };
+      const stopped = actualLaunchctl(args);
+      assert.equal(stopped.ok, false);
+      bootedOut = false;
+      return stopped;
+    }
+    if (args[0] === "bootstrap") assert.equal(bootedOut, false);
+    return actualLaunchctl(args);
+  };
+  config.targets.a.command.push("changed");
+  writeConfig();
+  assert.equal(installService(file, e).changed, true);
+  assert.equal(waits, 3);
+  const manifest = readFileSync(p.manifest, "utf8"), spec = readFileSync(p.plist, "utf8");
+  config.targets.a.command.push("another-change");
+  writeConfig();
+  neverStops = true;
+  assert.throws(() => installService(file, e), /still loaded/);
+  assert.equal(waits, 3 + 65_000 / 250, "bounded polling attempts");
+  assert.equal(readFileSync(p.manifest, "utf8"), manifest);
+  assert.equal(readFileSync(p.plist, "utf8"), spec);
+  unknown = true;
+  assert.throws(() => uninstallService(e), /determine service status/);
+  assert.equal(readFileSync(p.manifest, "utf8"), manifest);
+  assert.equal(readFileSync(p.plist, "utf8"), spec);
+});
+
+test("token-command credential variables trigger an install warning without copying them", (t) => {
+  const f = fixture(t);
+  if (!f) return;
+  const { e, file, home, config } = f;
+  writeFileSync(file, JSON.stringify({ ...config, servers: { s: { ...config.servers.s, tokenCommandEnv: ["VAULT_KEY"] } } }));
+  const install = installService(file, e);
+  assert.equal(install.environmentWarning, true);
+  const p = paths(home);
+  assert.doesNotMatch(readFileSync(p.plist, "utf8"), /VAULT_KEY/);
+  assert.doesNotMatch(readFileSync(p.manifest, "utf8"), /VAULT_KEY/);
+  const configured = configuredService(readManifest(e), e);
+  assert.deepEqual(configured.config.servers.s?.tokenCommandEnv, ["VAULT_KEY"]);
+  assert.deepEqual(configured.routeMap, routes(parseConfig(JSON.parse(readFileSync(file, "utf8")))));
+});
+
 test("rotating service logs contain only fixed metadata even with content-bearing errors", (t) => {
   const dir = tempDir(t);
   chmodSync(dir, 0o700);
@@ -148,7 +232,7 @@ test("rotating service logs contain only fixed metadata even with content-bearin
   }).join("");
   assert.ok(!both.includes("PRIVATE"));
   assert.ok(both.includes("dead-events") && both.includes("subscription-stopped"));
-  assert.deepEqual(noticed, ["dead-events", "subscription-stopped"]);
+  assert.deepEqual(noticed, ["poll-unauthorized", "dead-events", "subscription-stopped"]);
   assert.deepEqual(notificationArguments("dead-events"), ["-e", 'display notification "Some events need attention. Run mcp-event-proxy status." with title "MCP Event Proxy"']);
   assert.ok(!notificationArguments("ignored user-supplied text" as "dead-events")[1]!.includes("ignored"));
   // Refuse symlink logs (even if someone points one at another file).
@@ -335,6 +419,31 @@ test("fatal storage and process uncertainty are safely logged and notified, thro
   assert.match(text, /"reason":"process"/);
   assert.match(text, /"reason":"storage"/);
   assert.ok(notificationArguments("service-blocked")[1]!.includes("protect pending events"));
+});
+
+test("startup/runtime service failures and refused credentials notify independently, throttled across restarts", (t) => {
+  const dir = tempDir(t);
+  chmodSync(dir, 0o700);
+  const file = join(dir, "service.log"), uid = process.getuid?.() ?? 1;
+  const noticed: string[] = [];
+  const make = () => reporter(new ServiceLog(file, uid), (kind) => noticed.push(kind));
+  make()(serviceFailure(new Error("PRIVATE CONFIG OR ERROR")));
+  make()({ kind: "poll-failed", unauthorized: true, message: "PRIVATE TOKEN" } as ServiceActivity);
+  make()(serviceFailure(new Error("PRIVATE ERROR")));
+  make()({ kind: "poll-failed", unauthorized: true });
+  make()({ kind: "poll-failed", unauthorized: false });
+  assert.deepEqual(noticed, ["service-failed", "poll-unauthorized"]);
+  const old = new Date(Date.now() - 6 * 60_000);
+  utimesSync(file + ".failed", old, old);
+  utimesSync(file + ".unauthorized", old, old);
+  make()({ kind: "service-failed" });
+  make()({ kind: "poll-failed", unauthorized: true });
+  assert.deepEqual(noticed, ["service-failed", "poll-unauthorized", "service-failed", "poll-unauthorized"]);
+  assert.match(notificationArguments("service-failed")[1]!, /service status/);
+  assert.match(notificationArguments("poll-unauthorized")[1]!, /token or token command/);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /PRIVATE/);
+  assert.equal(statSync(file + ".failed").mode & 0o777, 0o600);
+  assert.equal(statSync(file + ".unauthorized").mode & 0o777, 0o600);
 });
 
 test("local filesystem check accepts an isolated Mac directory", { skip: process.platform !== "darwin" }, (t) => {

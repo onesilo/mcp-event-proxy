@@ -40,9 +40,10 @@ export class ServiceLog {
     this.uid = uid;
     this.limit = limit;
   }
-  /** A permanently blocked service restarts under launchd; don't spam its owner. */
-  shouldNotifyBlocked(now = Date.now()): boolean {
-    const marker = this.file + ".blocked";
+  /** Repeated failures may survive a launchd restart; throttle each reason independently. */
+  shouldNotify(kind: "service-blocked" | "service-failed" | "poll-unauthorized", now = Date.now()): boolean {
+    const suffix = kind === "service-blocked" ? ".blocked" : kind === "service-failed" ? ".failed" : ".unauthorized";
+    const marker = this.file + suffix;
     ensureDirectory(dirname(this.file), this.uid);
     if (exists(marker) && now - ownedFile(marker, this.uid).mtimeMs < 5 * 60_000) return false;
     const fd = openSync(marker, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
@@ -81,13 +82,21 @@ export class ServiceLog {
 }
 
 export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => void) {
+  const lastNotice = new Map<NotificationKind, number>();
   return (event: Diagnostic): void => {
     try { log.write(event); } catch { /* Do not fail polling or agents over diagnostics. */ }
-    if (event.kind === "dead-events" || event.kind === "subscription-stopped" || event.kind === "service-blocked") {
-      if (event.kind === "service-blocked") {
-        try { if (!log.shouldNotifyBlocked()) return; } catch { /* Still notify if the marker is unavailable. */ }
+    const kind = event.kind === "poll-failed" && event.unauthorized === true ? "poll-unauthorized" : event.kind;
+    if (kind === "dead-events" || kind === "subscription-stopped" || kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
+      if (kind === "service-blocked" || kind === "service-failed" || kind === "poll-unauthorized") {
+        const now = Date.now();
+        try { if (!log.shouldNotify(kind, now)) return; }
+        catch {
+          // If persistence is unavailable, still notify but throttle within this process.
+          if (now - (lastNotice.get(kind) ?? -Infinity) < 5 * 60_000) return;
+        }
+        lastNotice.set(kind, now);
       }
-      try { notify(event.kind); } catch { /* desktop notifications are best-effort */ }
+      try { notify(kind); } catch { /* desktop notifications are best-effort */ }
     }
   };
 }

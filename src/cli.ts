@@ -41,7 +41,7 @@ async function main(): Promise<void> {
     if (argument === "install") {
       const result = installService(values.config ?? defaultConfigPath());
       console.log(result.changed ? "Service installed and loaded." : "Service is already installed.");
-      if (result.environmentWarning) console.log("The login service does not inherit shell secrets; use tokenCommand or another credential source available at login.");
+      if (result.environmentWarning) console.log("The login service does not inherit shell secrets; make sure tokenEnv, tokenCommandEnv and webhook secretEnv credentials are available at login.");
     } else if (argument === "uninstall") {
       console.log(uninstallService() ? "Service stopped and removed. Event state and logs kept." : "Service is not installed.");
     } else if (argument === "status") {

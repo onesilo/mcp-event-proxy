@@ -74,20 +74,25 @@ node dist/cli.js service uninstall
 
 The service starts when you sign in, restarts after a crash (launchd throttles
 restarts), and checks for events promptly after a typical sleep/wake gap. It
-records absolute executable paths at install, including Node and each configured
-target and token command; reinstall after changing those programs or moving the
-installation. It does not copy your config or credentials into the plist.
+records absolute executable entry points at install, including Node and each
+configured target and token command. Stable symlinks can follow routine program
+updates without a reinstall. Run `service install --config /absolute/path/to/config.json`
+again after editing any config setting, changing command entry points or moving
+the installation: a running service does not reload config automatically.
+It does not copy your config or credentials into the plist.
 Launchd does not inherit your shell's environment. For an unattended login,
 prefer a token command that works at login (or another login-accessible
-credential source); environment-only tokens and webhook secrets must be
-available to the service independently. Never put a token in a LaunchAgent.
+credential source); environment-only tokens, variables named in
+`tokenCommandEnv`, and webhook secrets must be available to the service
+independently. Never put a token in a LaunchAgent.
 
 The service writes only fixed activity codes, counts and times to
 `~/Library/Application Support/mcp-event-proxy/service.log` (rotated at 256 KiB,
 one previous file retained). It discards child output/error text from these logs.
 Notification Center is notified when events are set aside, a subscription
-stops, or the proxy cannot safely continue because of a process or storage error.
-Repeated fatal notices are throttled; macOS notification settings may suppress
+stops, a server refuses credentials, the service fails to start or run, or the
+proxy cannot safely continue because of a process or storage error. Repeated
+failure and credential notices are throttled; macOS notification settings may suppress
 notices. Use the existing
 `status` command for detail. Uninstall does not remove queued events or logs.
 Stop the service before starting a foreground run or retrying failed events.

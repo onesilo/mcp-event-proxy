@@ -12,6 +12,11 @@ import type { Route } from "./types.ts";
 
 export const SERVICE_LABEL = "com.onesilo.mcp-event-proxy";
 const LAUNCHCTL = "/bin/launchctl";
+const EXIT_TIMEOUT_SECONDS = 60;
+export function launchctlTimeout(args: string[]): number {
+  // launchd gives service-run time to stop children and release the state lock.
+  return args[0] === "bootout" ? (EXIT_TIMEOUT_SECONDS + 15) * 1_000 : 20_000;
+}
 
 interface Pin {
   kind: "target" | "token";
@@ -39,7 +44,8 @@ export interface ServiceEnvironment {
   cli: string;
   path: string;
   cwd: string;
-  launchctl(args: string[]): { ok: boolean; stdout: string };
+  launchctl(args: string[]): { ok: boolean; stdout: string; uncertain?: boolean };
+  wait?(ms: number): void;
   localDirectory(dir: string): boolean;
 }
 
@@ -65,10 +71,14 @@ export function serviceEnvironment(): ServiceEnvironment {
         // Domain existence does not need its (potentially large) job inventory.
         const domain = args[0] === "print" && /^gui\/\d+$/.test(args[1] ?? "");
         const stdout = execFileSync(LAUNCHCTL, args, {
-          encoding: "utf8", stdio: ["ignore", domain ? "ignore" : "pipe", "ignore"], timeout: 20_000,
+          encoding: "utf8", stdio: ["ignore", domain ? "ignore" : "pipe", "ignore"], timeout: launchctlTimeout(args),
         });
         return { ok: true, stdout: stdout ?? "" };
-      } catch { return { ok: false, stdout: "" }; }
+      } catch (error) {
+        // A timeout/spawn failure says nothing about whether the job is loaded.
+        const uncertain = typeof (error as { status?: number }).status !== "number";
+        return { ok: false, stdout: "", uncertain };
+      }
     },
   };
 }
@@ -152,10 +162,12 @@ function readPrivate(file: string, uid: number): string {
 }
 
 function executable(file: string): string {
-  const real = realpathSync(file);
-  if (!statSync(real).isFile()) throw new Error("Not an executable file.");
-  accessSync(real, constants.X_OK);
-  return real;
+  const absolute = resolve(file);
+  // Keep the approved absolute entry point (e.g. a Homebrew or Claude
+  // symlink), not the versioned target that can disappear during updates.
+  if (!statSync(absolute).isFile()) throw new Error("Not an executable file.");
+  accessSync(absolute, constants.X_OK);
+  return absolute;
 }
 
 /** Resolve the executable, not command arguments, while the installer has its normal PATH. */
@@ -166,6 +178,21 @@ export function resolveProgram(program: string, cwd: string, path: string): stri
     try { return executable(join(dir, program)); } catch { /* next PATH entry */ }
   }
   throw new Error("A configured program could not be resolved. Install it or use its absolute path.");
+}
+
+function nodeProgram(e: ServiceEnvironment): string {
+  const running = executable(e.node);
+  // A different Node first in PATH is not what this CLI was tested with.
+  // Prefer a stable PATH entry only when it resolves to our current Node.
+  const actual = realpathSync(running);
+  for (const dir of e.path.split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    try {
+      const candidate = executable(join(dir, "node"));
+      if (realpathSync(candidate) === actual) return candidate;
+    } catch { /* next PATH entry */ }
+  }
+  return running;
 }
 
 function pinCommands(config: Config, e: ServiceEnvironment): Pin[] {
@@ -200,11 +227,11 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
   ensureLocalState(config.stateDir, e);
   return {
     version: 1, configPath, configStamp: `${st.ino}:${st.size}:${st.mtimeMs}`, stateDir: config.stateDir,
-    node: executable(e.node), cli, pins: pinCommands(config, e),
+    node: nodeProgram(e), cli, pins: pinCommands(config, e),
   };
 }
 
-/** A modified executable requires another explicit install; no PATH fallback in the daemon. */
+/** A changed configured program requires another explicit install; no PATH fallback in the daemon. */
 export function configuredService(manifest: Manifest, e: ServiceEnvironment): { config: Config; routeMap: Map<string, Route> } {
   checkPlatform(e);
   if (manifest.version !== 1 || !isAbsolute(manifest.configPath) || !Array.isArray(manifest.pins)) {
@@ -265,6 +292,7 @@ ${args}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>${EXIT_TIMEOUT_SECONDS}</integer>
   <key>StandardOutPath</key><string>/dev/null</string>
   <key>StandardErrorPath</key><string>/dev/null</string>
   <key>Umask</key><integer>63</integer>
@@ -280,32 +308,54 @@ export function readManifest(e: ServiceEnvironment): Manifest {
   return JSON.parse(readPrivate(p.manifest, e.uid)) as Manifest;
 }
 
+function loadedJob(e: ServiceEnvironment) {
+  const job = e.launchctl(["print", serviceId(e)]);
+  if (job.uncertain) throw new Error("Could not determine service status. No installation files were removed.");
+  return job;
+}
+
 function bootout(e: ServiceEnvironment): void {
-  const id = serviceId(e);
-  if (e.launchctl(["print", id]).ok && !e.launchctl(["bootout", id]).ok) {
+  if (!loadedJob(e).ok) return;
+  if (!e.launchctl(["bootout", serviceId(e)]).ok) {
     throw new Error("Could not stop the service. No installation files were removed.");
   }
-  if (e.launchctl(["print", id]).ok) throw new Error("The service is still loaded.");
+  // bootout may succeed before the job has actually disappeared. Never
+  // bootstrap over a job still stopping (or remove its configuration).
+  const wait = e.wait ?? ((ms: number) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  });
+  const interval = 250;
+  // If bootout returned before shutdown completed, allow the entire
+  // launchd exit grace period plus a little time for removing the job.
+  const maxWait = (EXIT_TIMEOUT_SECONDS + 5) * 1_000;
+  const deadline = performance.now() + maxWait;
+  const attempts = Math.ceil(maxWait / interval);
+  for (let i = 0; i <= attempts; i++) {
+    if (!loadedJob(e).ok) return;
+    if (i === attempts || performance.now() >= deadline) break;
+    wait(interval);
+  }
+  throw new Error("The service is still loaded. Retry after it stops; no installation files were removed.");
 }
 
 export function installService(configFile: string, e = serviceEnvironment()): { changed: boolean; environmentWarning: boolean } {
   checkGui(e);
   const manifest = createManifest(configFile, e);
   const { config } = configuredService(manifest, e);
-  const environmentWarning = Object.values(config.servers).some((s) => !!s.tokenEnv)
+  const environmentWarning = Object.values(config.servers).some((s) => !!s.tokenEnv || !!s.tokenCommandEnv?.length)
     || Object.values(config.targets).some((t) => t.type === "webhook" && !!t.secretEnv);
   const p = paths(e.home);
   ensureDirectory(p.dir, e.uid);
   ensureDirectory(dirname(p.plist), e.uid, false);
   const existing = optionalStat(p.manifest);
-  if ((!existing && optionalStat(p.plist)) || (!existing && e.launchctl(["print", serviceId(e)]).ok)) {
+  if ((!existing && optionalStat(p.plist)) || (!existing && loadedJob(e).ok)) {
     throw new Error("An unmanaged LaunchAgent with this label exists; refusing to replace it.");
   }
   const data = JSON.stringify(manifest, null, 2) + "\n";
   const spec = plist(manifest);
   const same = existing && optionalStat(p.plist) &&
     readPrivate(p.manifest, e.uid) === data && readPrivate(p.plist, e.uid) === spec;
-  if (same && e.launchctl(["print", serviceId(e)]).ok) return { changed: false, environmentWarning };
+  if (same && loadedJob(e).ok) return { changed: false, environmentWarning };
   if (existing) {
     ownedFile(p.manifest, e.uid);
     if (optionalStat(p.plist)) ownedFile(p.plist, e.uid);
@@ -323,7 +373,7 @@ export function uninstallService(e = serviceEnvironment()): boolean {
   checkGui(e);
   const p = paths(e.home);
   if (!optionalStat(p.manifest)) {
-    if (optionalStat(p.plist) || e.launchctl(["print", serviceId(e)]).ok) {
+    if (optionalStat(p.plist) || loadedJob(e).ok) {
       throw new Error("An unmanaged LaunchAgent exists; refusing to remove it.");
     }
     return false;
@@ -346,11 +396,11 @@ export function serviceStatus(e = serviceEnvironment()): { installed: boolean; l
     ownedFile(p.manifest, e.uid);
     ownedFile(p.plist, e.uid);
   }
-  const loaded = e.launchctl(["print", serviceId(e)]);
+  const loaded = loadedJob(e);
   return { installed, loaded: loaded.ok, running: loaded.ok && /^\s*state = running\s*$/m.test(loaded.stdout) };
 }
 
-export type NotificationKind = "dead-events" | "subscription-stopped" | "service-blocked";
+export type NotificationKind = "dead-events" | "subscription-stopped" | "service-blocked" | "service-failed" | "poll-unauthorized";
 
 /** Only fixed metadata reaches AppleScript: never a server, event or child error. */
 export function notificationArguments(kind: NotificationKind): string[] {
@@ -358,7 +408,11 @@ export function notificationArguments(kind: NotificationKind): string[] {
     ? "Some events need attention. Run mcp-event-proxy status."
     : kind === "service-blocked"
       ? "The service stopped to protect pending events. Check mcp-event-proxy service status and its log."
-      : "A subscription stopped. Run mcp-event-proxy status.";
+      : kind === "service-failed"
+        ? "The background service failed. Run mcp-event-proxy service status and check its log; reinstall if the config changed."
+        : kind === "poll-unauthorized"
+          ? "A server refused its credentials. Check the token or token command, then run mcp-event-proxy status."
+          : "A subscription stopped. Run mcp-event-proxy status.";
   return ["-e", `display notification "${message}" with title "MCP Event Proxy"`];
 }
 
