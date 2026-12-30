@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { parseConfig } from "../src/config.ts";
+import { tryLock } from "../src/lock.ts";
+import { McpClient } from "../src/mcp.ts";
+import { limits, OAuth } from "../src/oauth.ts";
+import { tempDir } from "./helpers.ts";
+
+/** An MCP server and its authorization server, with refresh tokens that work once. */
+async function authServer(t: TestContext) {
+  const s = {
+    origin: "", resource: undefined as unknown, meta: {} as Record<string, unknown>, ttl: 3600 as number | undefined,
+    clients: new Map<string, string[]>(), codes: new Map<string, Record<string, string>>(),
+    access: "", refresh: "", issued: 0, refreshes: 0, revoked: [] as string[], tokenStatus: 0, hint: true,
+  };
+  const server = createServer((req, res) => {
+    let text = "";
+    req.on("data", (c) => { text += c; });
+    req.on("end", () => {
+      const url = new URL(req.url!, s.origin);
+      const json = (status: number, body: unknown, headers = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body)); };
+      const issue = () => {
+        s.issued++; s.access = `access-${s.issued}`; s.refresh = `refresh-${s.issued}`;
+        json(200, { access_token: s.access, refresh_token: s.refresh, token_type: "Bearer", expires_in: s.ttl });
+      };
+      if (url.pathname === "/mcp") {
+        if (req.headers.authorization !== `Bearer ${s.access}`) {
+          json(401, {}, s.hint ? { "www-authenticate": `Bearer resource_metadata="${s.origin}/.well-known/oauth-protected-resource/mcp", scope="read offline_access"` } : {}); return;
+        }
+        json(200, { jsonrpc: "2.0", id: JSON.parse(text).id, result: { events: [] } }); return;
+      }
+      if (url.pathname === "/.well-known/oauth-protected-resource/mcp") { json(200, { resource: s.resource ?? `${s.origin}/mcp`, authorization_servers: [s.origin] }); return; }
+      if (url.pathname === "/.well-known/oauth-authorization-server") {
+        json(200, {
+          issuer: s.origin, authorization_endpoint: `${s.origin}/authorize`, token_endpoint: `${s.origin}/token`,
+          registration_endpoint: `${s.origin}/register`, revocation_endpoint: `${s.origin}/revoke`,
+          code_challenge_methods_supported: ["S256"], ...s.meta,
+        }); return;
+      }
+      if (url.pathname === "/register") {
+        const id = `client-${s.clients.size + 1}`; s.clients.set(id, JSON.parse(text).redirect_uris);
+        json(201, { client_id: id, client_secret: "shh" }); return;
+      }
+      const form = Object.fromEntries(new URLSearchParams(text));
+      if (url.pathname === "/revoke") { s.revoked.push(form.token!); json(200, {}); return; }
+      if (url.pathname === "/token") {
+        if (s.tokenStatus) { json(s.tokenStatus, { error: "temporarily_unavailable" }); return; }
+        if (form.grant_type === "refresh_token") {
+          s.refreshes++;
+          if (form.refresh_token !== s.refresh || form.client_secret !== "shh") { json(400, { error: "invalid_grant" }); return; }
+          issue(); return;
+        }
+        const asked = s.codes.get(form.code!); s.codes.delete(form.code!);
+        const challenge = createHash("sha256").update(form.code_verifier ?? "").digest("base64url");
+        if (!asked || asked.code_challenge !== challenge || asked.redirect_uri !== form.redirect_uri || asked.client_id !== form.client_id || form.resource !== asked.resource) { json(400, { error: "invalid_grant" }); return; }
+        issue(); return;
+      }
+      json(404, {});
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  s.origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return s;
+}
+type Auth = Awaited<ReturnType<typeof authServer>>;
+
+/** The person's browser: approve, and come back to the app. */
+function browser(s: Auth, change: (back: URL) => void = () => {}, seen: URL[] = []) {
+  return (href: string): void => {
+    const asked = new URL(href); seen.push(asked);
+    const q = Object.fromEntries(asked.searchParams);
+    assert.ok(s.clients.get(q.client_id!)?.includes(q.redirect_uri!), "the redirect is registered");
+    assert.equal(q.code_challenge_method, "S256");
+    s.codes.set("the-code", q);
+    const back = new URL(q.redirect_uri!); back.searchParams.set("code", "the-code"); back.searchParams.set("state", q.state!);
+    change(back);
+    void fetch(back).then((r) => r.text());
+  };
+}
+const file = (dir: string) => join(dir, "auth", "s.json");
+const edit = async (dir: string, change: object) => {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(file(dir), JSON.stringify({ ...JSON.parse(readFileSync(file(dir), "utf8")), ...change }));
+};
+
+test("signing in gives a token the server accepts, saved for this user only", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await assert.rejects(oauth.token(), /not signed in; run "mcp-event-proxy login s"/);
+  const seen: URL[] = [];
+  await oauth.login(browser(s, undefined, seen));
+  assert.equal(seen[0]!.searchParams.get("resource"), `${s.origin}/mcp`);
+  assert.equal(seen[0]!.searchParams.get("scope"), "read offline_access");
+  assert.equal(await oauth.token(), "access-1");
+  assert.equal(statSync(file(dir)).mode & 0o777, 0o600);
+  // Signing in again is the same app for the server, so the same connection.
+  await oauth.login(browser(s)); assert.equal(s.clients.size, 1); assert.equal(await oauth.token(), "access-2");
+  // Saved credentials are never used for another address.
+  await assert.rejects(new OAuth("s", "https://elsewhere.test/mcp", dir).token(), /not signed in/);
+});
+
+test("the well-known address is tried when the server gives no hint", async (t) => {
+  const s = await authServer(t); s.hint = false; const oauth = new OAuth("s", `${s.origin}/mcp`, tempDir(t));
+  await oauth.login(browser(s)); assert.equal(await oauth.token(), "access-1");
+});
+
+test("a sign-in that is not for us is refused", async (t) => {
+  const s = await authServer(t); const oauth = () => new OAuth("s", `${s.origin}/mcp`, tempDir(t)); const never = () => assert.fail("no browser");
+  s.resource = "https://elsewhere.test/mcp"; await assert.rejects(oauth().login(never), /another resource/);
+  s.resource = `${s.origin}/mc`; await assert.rejects(oauth().login(never), /another resource/);
+  s.resource = undefined;
+  for (const [meta, why] of [
+    [{ issuer: "https://elsewhere.test" }, /another issuer/], [{ code_challenge_methods_supported: ["plain"] }, /PKCE/],
+    [{ authorization_endpoint: "http://elsewhere.test/a" }, /https/], [{ token_endpoint: "file:///etc/passwd" }, /https/],
+  ] as const) { s.meta = meta; await assert.rejects(oauth().login(meta.authorization_endpoint ? never : browser(s)), why); }
+  s.meta = {};
+  await assert.rejects(oauth().login(browser(s, (b) => b.searchParams.set("iss", "https://elsewhere.test"))), /another authorization server/);
+  await assert.rejects(oauth().login(browser(s, (b) => { b.searchParams.delete("code"); b.searchParams.set("error", "access_denied"); })), /access_denied/);
+  s.meta = { authorization_response_iss_parameter_supported: true };
+  await assert.rejects(oauth().login(browser(s)), /another authorization server/);
+  await oauth().login(browser(s, (b) => b.searchParams.set("iss", s.origin)));
+});
+
+test("a callback with the wrong state is ignored, and waiting ends", async (t) => {
+  limits.loginMs = 300; t.after(() => { limits.loginMs = 300_000; });
+  const s = await authServer(t); const dir = tempDir(t);
+  await assert.rejects(new OAuth("s", `${s.origin}/mcp`, dir).login(browser(s, (b) => b.searchParams.set("state", "forged"))), /nobody finished/);
+  assert.equal(existsSync(file(dir)), false);
+});
+
+test("several askers cause one refresh, because a refresh token works once", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const url = `${s.origin}/mcp`;
+  await new OAuth("s", url, dir).login(browser(s));
+  await edit(dir, { expiresAt: Date.now() + 1000 });
+  const tokens = await Promise.all(Array.from({ length: 5 }, () => new OAuth("s", url, dir).token()));
+  assert.deepEqual(new Set(tokens), new Set(["access-2"])); assert.equal(s.refreshes, 1);
+});
+
+test("a token the server ended early is replaced once", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const url = `${s.origin}/mcp`; const oauth = new OAuth("s", url, dir);
+  await oauth.login(browser(s));
+  await edit(dir, { accessToken: "ended", expiresAt: undefined });
+  const client = new McpClient({ url, token: (rejected) => oauth.token(rejected) });
+  assert.deepEqual(await client.listEvents(), []); assert.equal(s.refreshes, 1);
+});
+
+test("an ended sign-in asks for a new one; a passing failure does not", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); await edit(dir, { expiresAt: 1 });
+  s.tokenStatus = 503;
+  await assert.rejects(oauth.token(), (e: any) => /could not refresh.*temporarily_unavailable/.test(e.message) && !e.unauthorized);
+  s.tokenStatus = 0; assert.equal(await oauth.token(), "access-2");
+  await edit(dir, { expiresAt: 1, refreshToken: "gone" });
+  await assert.rejects(oauth.token(), (e: any) => /has ended; run "mcp-event-proxy login s"/.test(e.message) && e.unauthorized);
+  await oauth.login(browser(s)); assert.equal(s.clients.size, 1); assert.equal(await oauth.token(), "access-3");
+});
+
+test("signing out tells the server and removes the file, and says when it could not", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await oauth.login(browser(s)); assert.equal(await oauth.logout(), true);
+  assert.deepEqual(s.revoked, ["refresh-1"]); assert.equal(existsSync(file(dir)), false);
+  await oauth.login(browser(s)); await edit(dir, { revocationEndpoint: "http://127.0.0.1:1/revoke" });
+  assert.equal(await oauth.logout(), false); assert.equal(existsSync(file(dir)), false);
+});
+
+test("a held sign-in is waited for, then reported", async (t) => {
+  limits.lockMs = 200; t.after(() => { limits.lockMs = 60_000; });
+  const dir = tempDir(t); const release = tryLock(join(dir, "auth"), "s.lock")!; t.after(release);
+  await assert.rejects(new OAuth("s", "https://x.test/mcp", dir).token(), /another process/);
+});
+
+test("a server uses one way to get its token", () => {
+  const config = (server: object) => parseConfig({ servers: { s: { url: "https://x.test/mcp", ...server } }, targets: { c: { type: "command", command: ["true"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  assert.equal(config({ auth: "oauth" }).servers.s!.auth, "oauth");
+  assert.throws(() => config({ auth: "oauth", tokenEnv: "X" }), /one of auth/); assert.throws(() => config({ auth: "basic" }), /must be "oauth"/);
+});

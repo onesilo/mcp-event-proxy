@@ -1,11 +1,18 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ServerConfig } from "./config.ts";
+import { OAuth } from "./oauth.ts";
 
 const run = promisify(execFile);
 
-/** Tokens come from the environment or a program, never from the config file. */
-export async function readToken(name: string, server: ServerConfig): Promise<string | undefined> {
+/**
+ * Tokens come from a sign-in, the environment or a program, never from the
+ * config file. `rejected` is a token the server just refused.
+ */
+export async function readToken(
+  name: string, server: ServerConfig, stateDir: string, rejected?: string,
+): Promise<string | undefined> {
+  if (server.auth === "oauth") return new OAuth(name, server.url, stateDir).token(rejected);
   if (server.tokenEnv) {
     const value = process.env[server.tokenEnv];
     if (!value) throw new Error(`${name}: ${server.tokenEnv} is not set`);

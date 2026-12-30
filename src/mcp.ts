@@ -38,8 +38,8 @@ export interface PollResult {
 
 export interface McpServer {
   url: string;
-  /** Called for every request, so a rotated token is picked up. */
-  token(): Promise<string | undefined>;
+  /** Called for every request, so a rotated token is picked up. `rejected` is one the server just refused. */
+  token(rejected?: string): Promise<string | undefined>;
 }
 
 export class McpClient {
@@ -86,9 +86,9 @@ export class McpClient {
   }
 
   private async call(
-    method: string, params: Record<string, unknown>, name?: string, signal?: AbortSignal,
+    method: string, params: Record<string, unknown>, name?: string, signal?: AbortSignal, renewed?: string,
   ): Promise<Record<string, unknown>> {
-    const token = await this.server.token();
+    const token = renewed ?? await this.server.token();
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const id = this.nextId++;
     const response = await fetch(this.server.url, {
@@ -117,6 +117,11 @@ export class McpClient {
       }),
     });
     const text = await response.text();
+    if (response.status === 401 && token && renewed === undefined) {
+      // The token may have been ended early. Try once more if there is another.
+      const other = await this.server.token(token);
+      if (other && other !== token) return this.call(method, params, name, signal, other);
+    }
     if (response.status === 401) throw new McpError("the server refused the token (401)", { unauthorized: true });
     const message = parseBody(text, response.headers.get("content-type") ?? "", id);
     if (message?.error) {

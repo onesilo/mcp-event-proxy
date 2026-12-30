@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
+import { saveJson } from "./files.ts";
 import type { EventOccurrence, QueuedEvent, Route } from "./types.ts";
 
 const SEEN_LIMIT = 2000;
@@ -185,7 +185,7 @@ export class State {
     const next = structuredClone(this.data);
     change(next);
     if (persist) {
-      try { save(this.file, next); }
+      try { saveJson(this.file, next); }
       catch (err) {
         this.broken = true;
         throw new StorageError(`the state could not be saved: ${(err as Error).message}`);
@@ -212,18 +212,4 @@ function load(file: string): Data {
   // Version 1 was only ever a prototype, and its event ids could collide.
   if (data.version !== 2) throw new Error(`${file} was written by another version of mcp-event-proxy; move it away to start again`);
   return data;
-}
-
-function save(file: string, data: Data): void {
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeFileSync(fd, JSON.stringify(data));
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
-  renameSync(tmp, file);
-  // The rename itself must reach the disk too.
-  const dir = openSync(dirname(file), "r");
-  try { fsyncSync(dir); } finally { closeSync(dir); }
 }

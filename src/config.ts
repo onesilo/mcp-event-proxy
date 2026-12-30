@@ -10,6 +10,8 @@ export interface ServerConfig {
   tokenEnv?: string;
   /** Program that prints the bearer token, e.g. a password manager's CLI. */
   tokenCommand?: string[];
+  /** Sign in with `mcp-event-proxy login <server>`. */
+  auth?: "oauth";
 }
 
 export interface SubscriptionConfig {
@@ -93,7 +95,7 @@ export function routes(config: Config): Map<string, Route> {
         : [t.type, t.cwd, t.command, t.mcpConfig ?? null];
     return [s.id, {
       target: s.target,
-      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, s.event, s.arguments]),
+      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.auth ?? null, s.event, s.arguments]),
       destination: identity(destination),
     }];
   }));
@@ -123,11 +125,13 @@ export function parseConfig(raw: unknown): Config {
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     const s = obj(value, at);
-    known(s, ["url", "tokenEnv", "tokenCommand"], at);
+    known(s, ["url", "auth", "tokenEnv", "tokenCommand"], at);
     const url = httpUrl(s.url, `${at}.url`);
-    if (s.tokenEnv !== undefined && s.tokenCommand !== undefined) fail(`${at}: use tokenEnv or tokenCommand, not both`);
+    if ([s.auth, s.tokenEnv, s.tokenCommand].filter((v) => v !== undefined).length > 1) fail(`${at}: use one of auth, tokenEnv and tokenCommand`);
+    if (s.auth !== undefined && s.auth !== "oauth") fail(`${at}.auth must be "oauth"`);
     servers[name] = {
       url,
+      auth: s.auth as "oauth" | undefined,
       tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
       tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
     };
