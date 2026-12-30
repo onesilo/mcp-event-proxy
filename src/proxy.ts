@@ -109,7 +109,7 @@ export class Proxy {
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
-        if (err instanceof StorageError || err instanceof SignInChangedError) throw err;
+        if (err instanceof StorageError || err instanceof StillRunningError || err instanceof SignInChangedError) throw err;
         this.checkSignIn(sub.server);
         if (signal.aborted) return;
         const message = (err as Error).message;

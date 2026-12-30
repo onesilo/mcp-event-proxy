@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig, type ServerConfig } from "../src/config.ts";
@@ -448,6 +448,14 @@ test("a state directory that others can use, or a link to one, is refused", (t) 
   const dir = join(tempDir(t), "state"); acquireLock(dir)();
   symlinkSync(dir, `${dir}-link`); assert.throws(() => acquireLock(`${dir}-link`), /yours alone/);
   chmodSync(dir, 0o755); assert.throws(() => acquireLock(dir), /yours alone/); chmodSync(dir, 0o700);
+  const other = join(dir, "other"); writeFileSync(other, "", { mode: 0o600 });
+  rmSync(join(dir, "lock.db")); symlinkSync(other, join(dir, "lock.db")); assert.throws(() => acquireLock(dir), /yours alone/);
+  rmSync(join(dir, "lock.db")); writeFileSync(join(dir, "lock.db"), "", { mode: 0o644 }); assert.throws(() => acquireLock(dir), /yours alone/);
+  // A second try in the same process does not take the lock away from the first.
+  rmSync(join(dir, "lock.db")); const release = acquireLock(dir); assert.throws(() => acquireLock(dir), /already running/);
+  const src = `const {acquireLock}=await import(${JSON.stringify(join(import.meta.dirname, "../src/lock.ts"))});try{acquireLock(${JSON.stringify(dir)});console.log("got")}catch(e){console.log(e.message)}`;
+  assert.match(execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", src], { encoding: "utf8" }), /already running/); release();
+  const pipe = join(dir, "pipe"); execFileSync("mkfifo", ["-m", "600", pipe]); assert.throws(() => new State(pipe), /yours alone/);
   const file = join(dir, "state.json"); new State(file).subscription("s", "x"); chmodSync(file, 0o666);
   assert.throws(() => new State(file), /yours alone/);
 });
@@ -460,4 +468,17 @@ test("a token command that ignores its time limit is stopped", async (t) => {
   await assert.rejects(readToken("s", server('console.log("abc");process.exitCode=1'), dir), /did not print a token/);
   await assert.rejects(readToken("s", server(`process.on("SIGTERM",()=>{});require("fs").writeFileSync(${JSON.stringify(pid)},String(process.pid));setInterval(()=>{},1000)`), dir), /did not print a token/);
   assert.equal(alive(Number(readFileSync(pid, "utf8"))), false);
+});
+
+test("a token command that cannot be stopped ends the proxy and is not started again", async (t) => {
+  limits.termMs = limits.killMs = 200; tokenLimits.commandMs = 300; const kill = process.kill; let group = 0;
+  t.after(() => { process.kill = kill; limits.termMs = 10_000; limits.killMs = 5_000; tokenLimits.commandMs = 30_000; try { kill(-group, "SIGKILL"); } catch { /* gone */ } });
+  const dir = tempDir(t); const ran = join(dir, "ran");
+  const tok = script(dir, "tok", `require("fs").appendFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
+  const config = parseConfig({ stateDir: join(dir, "state"), servers: { s: { url: "https://x.test/mcp", tokenCommand: [tok] } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  acquireLock(config.stateDir)();
+  process.kill = ((p: number, s?: string | number) => { if (s === 0) return kill(p, 0); group = -p; return true; }) as typeof process.kill;
+  const run = new Proxy({ config, state: new State(join(config.stateDir, "state.json")), log() {}, retryBaseMs: 1, target: () => ({ run: async () => ({}) }),
+    client: () => new McpClient({ url: "https://x.test/mcp", token: () => readToken("s", config.servers.s!, config.stateDir) }) }).run(signal);
+  await assert.rejects(run, StillRunningError); assert.equal(readFileSync(ran, "utf8"), "x");
 });

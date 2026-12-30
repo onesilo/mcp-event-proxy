@@ -1,7 +1,6 @@
-import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { privateDir } from "./files.ts";
+import { privateDir, privateLockFile } from "./files.ts";
 
 // Node closes a database that nothing refers to any more, and that would let go of the lock.
 const held = new Set<DatabaseSync>();
@@ -24,9 +23,9 @@ export function tryLock(dir: string, name: string): (() => void) | undefined {
   // What is in here decides which processes are stopped, so nobody else may write to it.
   privateDir(dir);
   const file = join(dir, name);
+  privateLockFile(file);
   const db = new DatabaseSync(file);
   try {
-    chmodSync(file, 0o600);
     db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
   } catch (err) {
     db.close();
