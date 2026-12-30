@@ -8,7 +8,7 @@ import { Proxy } from "./proxy.ts";
 import { OAuth, openBrowser } from "./oauth.ts";
 import { State } from "./state.ts";
 import { createTarget } from "./targets/index.ts";
-import { readToken, signInOf } from "./token.ts";
+import { readToken, signInOf, signInOfRun } from "./token.ts";
 
 const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 
@@ -54,7 +54,7 @@ async function main(): Promise<void> {
         log("info", `watching ${config.subscriptions.length} subscription(s)`);
         await new Proxy({
           config, state: new State(stateFile), log, signIn,
-          client: (name) => client(config, name),
+          client: (name, began) => client(config, name, began),
           target: (_name, target) => createTarget(target),
         }).run(stop.signal);
       } finally { release(); }
@@ -84,7 +84,7 @@ async function main(): Promise<void> {
     }
     case "headers": {
       const name = server();
-      const token = await readToken(name, config.servers[name]!, config.stateDir);
+      const token = await readToken(name, config.servers[name]!, config.stateDir, undefined, signInOfRun(name));
       process.stdout.write(`${JSON.stringify(token ? { Authorization: `Bearer ${token}` } : {})}\n`);
       return;
     }
@@ -110,9 +110,9 @@ async function main(): Promise<void> {
   }
 }
 
-function client(config: Config, name: string): McpClient {
+function client(config: Config, name: string, signIn?: string | null): McpClient {
   const server = config.servers[name]!;
-  return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected) });
+  return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected, signIn) });
 }
 
 function log(level: string, message: string): void {

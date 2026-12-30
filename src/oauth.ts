@@ -40,11 +40,16 @@ interface Credentials {
 
 export class SignInError extends Error {}
 
+/** Cursors, events and the conversation belong to the old account. A new start sorts that out. */
+export class SignInChangedError extends Error {}
+
 export class OAuth {
   private readonly name: string;
   private readonly url: string;
   private readonly dir: string;
   private readonly file: string;
+  /** Changes with every logout. */
+  private readonly signedOut: string;
   private readonly trust: Trust;
 
   /** `origins`: where else than at the server itself the sign-in may take place. */
@@ -54,20 +59,30 @@ export class OAuth {
     this.trust = new Trust(url, origins);
     this.dir = join(stateDir, "auth");
     this.file = join(this.dir, `${encodeURIComponent(name)}.json`);
+    this.signedOut = join(this.dir, `${encodeURIComponent(name)}.signed-out`);
   }
 
   signIn(): string | undefined { return this.load()?.signIn; }
 
-  /** A token that works now. `rejected` is one the server just refused. */
-  async token(rejected?: string): Promise<string> {
+  /** Throws when the saved sign-in is not the one the caller began with. Null: it began without one. */
+  private expect(saved: Credentials | undefined, signIn: string | null | undefined): void {
+    if (signIn !== undefined && (saved?.signIn ?? null) !== signIn) {
+      throw new SignInChangedError(`the sign-in for ${this.name} changed; start again to use it`);
+    }
+  }
+
+  /** A token that works now. `rejected` is one the server just refused, `signIn` the one it must come from. */
+  async token(rejected?: string, signIn?: string | null): Promise<string> {
     const usable = (c: Credentials) => c.accessToken !== rejected
       && (c.refreshAt === undefined || c.refreshAt > Date.now());
     const saved = this.load();
+    this.expect(saved, signIn);
     if (saved && usable(saved)) return saved.accessToken;
     // A refresh token works once, and the agent we start asks for tokens too:
     // one process refreshes, the others wait and read what it saved.
     return this.locked(async () => {
       const now = this.load();
+      this.expect(now, signIn);
       if (!now) throw this.needsLogin("not signed in");
       if (usable(now)) return now.accessToken;
       if (!now.refreshToken) throw this.needsLogin("the sign-in has ended");
@@ -87,6 +102,7 @@ export class OAuth {
 
   async login(show: (url: string) => void): Promise<void> {
     const saved = this.load();
+    const signedOut = readPrivate(this.signedOut);
     const { resource, issuer, endpoints, scope, sendsIssuer } = await discover(this.url, this.trust);
     const known = saved?.issuer === issuer ? saved.client : undefined;
 
@@ -123,7 +139,7 @@ export class OAuth {
       };
       const kept = await this.locked(async () => {
         // Somebody signed out, or signed in elsewhere, while the browser was open.
-        if (this.load()?.signIn !== saved?.signIn) return false;
+        if (this.load()?.signIn !== saved?.signIn || readPrivate(this.signedOut) !== signedOut) return false;
         this.save(signedIn);
         return true;
       });
@@ -141,6 +157,8 @@ export class OAuth {
   async logout(): Promise<boolean> {
     return this.locked(async () => {
       const saved = this.load(false);
+      // Also ends a login that is still open in the browser, even a first one.
+      saveJson(this.signedOut, randomUUID());
       rmSync(this.file, { force: true });
       return !saved || this.revoke(saved);
     });

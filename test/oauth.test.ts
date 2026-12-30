@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
@@ -8,9 +9,10 @@ import { test, type TestContext } from "node:test";
 import { parseConfig, routes } from "../src/config.ts";
 import { tryLock } from "../src/lock.ts";
 import { McpClient } from "../src/mcp.ts";
-import { limits, OAuth } from "../src/oauth.ts";
-import { Proxy, SignInChangedError } from "../src/proxy.ts";
+import { limits, OAuth, SignInChangedError } from "../src/oauth.ts";
+import { Proxy } from "../src/proxy.ts";
 import { State } from "../src/state.ts";
+import { signInOfRun } from "../src/token.ts";
 import { fakeServer, tempDir } from "./helpers.ts";
 
 /** An MCP server and its authorization server, with refresh tokens that work once. */
@@ -259,4 +261,46 @@ test("codes and tokens go only to the server's own origin, or to one the person 
   const config = (server: object) => () => parseConfig({ servers: { s: { url, ...server } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
   assert.doesNotThrow(config({ auth: "oauth", authOrigins: ["https://login.example.com"] }));
   for (const bad of [{ authOrigins: ["https://login.example.com"] }, { auth: "oauth", authOrigins: ["https://login.example.com/x"] }, { auth: "oauth", authOrigins: ["http://login.example.com"] }]) assert.throws(config(bad), /authOrigins/);
+});
+
+test("signing out also ends a first login that is still open", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); const approve = browser(s);
+  await assert.rejects(oauth.login((url) => { void oauth.logout().then(() => approve(url)); }), /nothing was saved/);
+  assert.equal(existsSync(file(dir)), false); assert.deepEqual(s.revoked, ["refresh-1"]);
+  await oauth.login(browser(s)); assert.ok(oauth.signIn());
+});
+
+test("a token comes only from the sign-in the caller began with", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
+  await assert.rejects(oauth.token(undefined, null), /not signed in/);
+  await oauth.login(browser(s)); const first = oauth.signIn()!;
+  await assert.rejects(oauth.token(undefined, null), SignInChangedError);
+  assert.equal(await oauth.token(undefined, first), "access-1");
+  assert.equal(await oauth.token("access-1", first), "access-2", "a refresh is still the same sign-in");
+  await oauth.login(browser(s)); await assert.rejects(oauth.token(undefined, first), SignInChangedError);
+  await oauth.logout(); await assert.rejects(oauth.token(undefined, first), SignInChangedError);
+  // The agent's own `headers` command keeps to it too.
+  await oauth.login(browser(s));
+  const path = join(dir, "config.json");
+  writeFileSync(path, JSON.stringify({ stateDir: dir, servers: { s: { url: `${s.origin}/mcp`, auth: "oauth" } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] }));
+  const headers = (began?: string) => new Promise<{ code: number | null; out: string }>((done) => {
+    const cli = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "headers", "s", "--config", path], { env: { ...process.env, ...(began ? { MCP_EVENT_PROXY_SIGN_INS: JSON.stringify({ s: began }) } : {}) } });
+    let out = ""; cli.stdout.on("data", (d) => { out += d; }); cli.once("close", (code) => done({ code, out }));
+  });
+  const token = await oauth.token();
+  assert.deepEqual(await headers(oauth.signIn()), { code: 0, out: `{"Authorization":"Bearer ${token}"}\n` });
+  assert.deepEqual(await headers(first), { code: 1, out: "" }); assert.equal((await headers()).code, 0);
+});
+
+test("a run during which the sign-in changed does not finish its events", async (t) => {
+  for (const ok of [true, false]) {
+    const dir = tempDir(t); let id = "one"; let seen: string | null | undefined;
+    const server = await fakeServer(t, () => ({ result: { events: [{ eventId: "e", name: "n" }], cursor: "c", nextPollMs: 3_600_000 } }));
+    const config = parseConfig({ stateDir: dir, servers: { s: { url: server.url, auth: "oauth" } }, targets: { c: { type: "command", command: ["x"], batchSeconds: 0 } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+    const state = new State(join(dir, "state.json"));
+    const target = { run: async (_e: unknown, ctx: { env?: NodeJS.ProcessEnv }) => { seen = signInOfRun("s", ctx.env); id = "two"; if (!ok) throw new Error("lost access"); return { sessionId: "x" }; } };
+    await assert.rejects(new Proxy({ config, state, signIn: () => id, client: () => new McpClient({ url: server.url, token: async () => "t" }), target: () => target, log() {} }).run(new AbortController().signal), SignInChangedError);
+    assert.equal(seen, "one"); assert.equal(state.snapshot().queue.length, 1); assert.deepEqual(state.snapshot().sessions, {});
+    assert.equal(state.reconcile(routes(config, () => id)), 1);
+  }
 });
