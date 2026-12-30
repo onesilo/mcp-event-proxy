@@ -55,6 +55,40 @@ node dist/cli.js run --config config.json
 | `events <server>` | Lists the events a server offers |
 | `status` | Shows subscriptions, waiting events and failed ones |
 | `retry` | Queues the failed events again |
+| `service install` | Installs and loads a macOS per-user login service |
+| `service status` | Shows whether that service is installed and loaded |
+| `service uninstall` | Stops and removes the service; keeps event state and logs |
+
+## Run in the background on macOS
+
+After building the proxy and choosing its configuration, install the current
+user's LaunchAgent. Do not use sudo. The config must be a regular file owned by
+you with no group or other access (for example, `chmod 600 config.json`), and
+the state directory must also be private (`0700`).
+
+```bash
+node dist/cli.js service install --config /absolute/path/to/config.json
+node dist/cli.js service status
+node dist/cli.js service uninstall
+```
+
+The service starts when you sign in, restarts after a crash (launchd throttles
+restarts), and checks for events promptly after a typical sleep/wake gap. It
+records absolute executable paths at install, including Node and each configured
+target and token command; reinstall after changing those programs or moving the
+installation. It does not copy your config or credentials into the plist.
+Launchd does not inherit your shell's environment. For an unattended login,
+prefer a token command that works at login (or another login-accessible
+credential source); environment-only tokens and webhook secrets must be
+available to the service independently. Never put a token in a LaunchAgent.
+
+The service writes only fixed activity codes, counts and times to
+`~/Library/Application Support/mcp-event-proxy/service.log` (rotated at 256 KiB,
+one previous file retained). It discards child output/error text from these logs.
+Notification Center is notified when events are set aside or a subscription
+stops; macOS notification settings may suppress the notices. Use the existing
+`status` command for detail. Uninstall does not remove queued events or logs.
+Stop the service before starting a foreground run or retrying failed events.
 
 ## Targets
 
@@ -78,7 +112,7 @@ Events can carry text written by strangers, and your agent acts with your permis
 ## Not there yet
 
 - Signing in to a server with OAuth. Today you supply a token.
-- Installing it as a background service.
+- Installing a background service on platforms other than macOS.
 - Servers that offer only push or webhook delivery, and `x-mcp-header` arguments.
 
 ## Development

@@ -4,6 +4,7 @@ import { McpClient, McpError } from "./mcp.ts";
 import type { State } from "./state.ts";
 import { stopLeftover } from "./targets/process.ts";
 import type { Target } from "./types.ts";
+import { waitForPoll, type PollWake, type ServiceActivity } from "./service-activity.ts";
 
 export interface ProxyOptions {
   config: Config;
@@ -15,6 +16,9 @@ export interface ProxyOptions {
   minPollMs?: number;
   retryBaseMs?: number;
   now?(): number;
+  /** Metadata-only diagnostics for the unattended service. */
+  activity?(event: ServiceActivity): void;
+  pollWake?: PollWake;
 }
 
 const MAX_RETRY_MS = 30 * 60_000;
@@ -44,12 +48,14 @@ export class Proxy {
     let failures = 0;
     while (!signal.aborted) {
       let wait: number;
+      const generation = this.o.pollWake?.generation;
       try {
         const poll = await client.poll({
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, fingerprint).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
         }, signal);
         const added = state.recordPoll(sub.id, sub.target, poll);
+        this.o.activity?.({ kind: "poll", count: added });
         if (failures) log("info", `${sub.id}: connected again`);
         failures = 0;
         if (added) { log("info", `${sub.id}: ${added} new`); this.wakes.get(sub.target)?.(); }
@@ -60,14 +66,16 @@ export class Proxy {
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
           state.stop(sub.id, message);
+          this.o.activity?.({ kind: "subscription-stopped" });
           log("error", `${sub.id}: stopped, the server refused the subscription: ${message}`);
           return;
         }
         failures++;
+        this.o.activity?.({ kind: "poll-failed", unauthorized: err instanceof McpError && err.unauthorized });
         wait = this.backoff(failures);
         log(err instanceof McpError && err.unauthorized ? "error" : "warn", `${sub.id}: ${message}; next try in ${Math.round(wait / 1000)}s`);
       }
-      await sleep(wait, signal);
+      await waitForPoll(wait, signal, this.o.pollWake, generation);
     }
   }
 
@@ -87,6 +95,7 @@ export class Proxy {
       if (signal.aborted) return;
       const allowedAt = state.runAllowedAt(name, config.maxRunsPerHour, this.now());
       if (allowedAt > this.now()) {
+        this.o.activity?.({ kind: "rate-limited" });
         log("warn", `${name}: reached ${config.maxRunsPerHour} runs an hour; events wait until ${new Date(allowedAt).toISOString()}`);
         await sleep(allowedAt - this.now(), signal);
         continue;
@@ -95,6 +104,7 @@ export class Proxy {
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
       state.startRun(name, this.now());
+      this.o.activity?.({ kind: "run-started", count: events.length });
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
       const timeout = AbortSignal.timeout(config.timeoutMinutes * 60_000);
       try {
@@ -103,12 +113,15 @@ export class Proxy {
         });
         if (result.sessionId) state.setSession(name, result.sessionId);
         state.complete(keys);
+        this.o.activity?.({ kind: "run-finished" });
         log("info", `${name}: done`);
       } catch (err) {
         // Stopping the proxy is not the event's fault: keep it, count nothing.
         if (signal.aborted) return;
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
+        this.o.activity?.({ kind: "run-failed" });
+        if (dead.length) this.o.activity?.({ kind: "dead-events", count: dead.length });
         log("warn", `${name}: failed: ${message}`);
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
       }

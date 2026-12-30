@@ -1,0 +1,55 @@
+import { join } from "node:path";
+import { McpClient } from "./mcp.ts";
+import { Proxy } from "./proxy.ts";
+import { WakeMonitor } from "./service-activity.ts";
+import { configuredService, notifyDesktop, paths, readManifest, serviceEnvironment } from "./service.ts";
+import { ServiceLog, reporter } from "./service-log.ts";
+import { acquireLock, State } from "./state.ts";
+import { createTarget } from "./targets/index.ts";
+import { readToken } from "./token.ts";
+
+/** Internal entry point used by the logged-in user's LaunchAgent. */
+export async function runService(): Promise<void> {
+  const e = serviceEnvironment();
+  const p = paths(e.home);
+  const report = reporter(new ServiceLog(p.log, e.uid), notifyDesktop);
+  let config, release: () => void;
+  try {
+    config = configuredService(readManifest(e), e);
+    release = acquireLock(config.stateDir);
+  } catch {
+    report({ kind: "service-failed" });
+    throw new Error("Background service could not start.");
+  }
+  const stop = new AbortController();
+  const abort = () => stop.abort();
+  process.once("SIGINT", abort);
+  process.once("SIGTERM", abort);
+  const wake = new WakeMonitor();
+  const stopWake = wake.start();
+  report({ kind: "service-started" });
+  try {
+    await new Proxy({
+      config,
+      state: new State(join(config.stateDir, "state.json")),
+      client(name) {
+        const server = config.servers[name]!;
+        return new McpClient({ url: server.url, token: () => readToken(name, server) });
+      },
+      target: (_name, target) => createTarget(target),
+      log() { /* Never persist the normal CLI's potentially content-bearing strings. */ },
+      activity: report,
+      pollWake: wake,
+    }).run(stop.signal);
+    report({ kind: "service-stopped" });
+  } catch {
+    report({ kind: "service-failed" });
+    // launchd will restart the program; do not print the error's content.
+    throw new Error("Background service stopped unexpectedly.");
+  } finally {
+    stopWake();
+    process.removeListener("SIGINT", abort);
+    process.removeListener("SIGTERM", abort);
+    release();
+  }
+}

@@ -7,6 +7,8 @@ import { Proxy } from "./proxy.ts";
 import { State, acquireLock } from "./state.ts";
 import { createTarget } from "./targets/index.ts";
 import { readToken } from "./token.ts";
+import { installService, serviceStatus, uninstallService } from "./service.ts";
+import { runService } from "./service-run.ts";
 
 const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
 
@@ -14,6 +16,9 @@ const HELP = `mcp-event-proxy: run a local agent when an MCP event arrives
   mcp-event-proxy events <server>  list the events a server offers
   mcp-event-proxy status           show subscriptions, waiting and failed events
   mcp-event-proxy retry            queue the failed events again (stop "run" first)
+  mcp-event-proxy service install  install and load the macOS login service
+  mcp-event-proxy service uninstall  stop and remove the login service
+  mcp-event-proxy service status   show whether the macOS service is loaded
 
   --config <file>   default: ${defaultConfigPath()}
 `;
@@ -25,6 +30,24 @@ async function main(): Promise<void> {
   });
   const [command, argument] = positionals;
   if (values.help || !command) { process.stdout.write(HELP); return; }
+  if (command === "service-run") {
+    // Internal daemon entry. Never print exception details to launchd.
+    try { await runService(); } catch { process.stderr.write("mcp-event-proxy: background service failed\n"); process.exitCode = 1; }
+    return;
+  }
+  if (command === "service") {
+    if (argument === "install") {
+      const result = installService(values.config ?? defaultConfigPath());
+      console.log(result.changed ? "Service installed and loaded." : "Service is already installed.");
+      if (result.environmentWarning) console.log("The login service does not inherit shell secrets; use tokenCommand or another credential source available at login.");
+    } else if (argument === "uninstall") {
+      console.log(uninstallService() ? "Service stopped and removed. Event state and logs kept." : "Service is not installed.");
+    } else if (argument === "status") {
+      const status = serviceStatus();
+      console.log(`Service: ${status.installed ? "installed" : "not installed"}; ${status.loaded ? (status.running ? "running" : "loaded") : "not loaded"}.`);
+    } else throw new Error("Use service install, service uninstall or service status.");
+    return;
+  }
   const config = loadConfig(values.config ?? defaultConfigPath());
   const stateFile = join(config.stateDir, "state.json");
 
