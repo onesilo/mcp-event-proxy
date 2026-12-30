@@ -107,7 +107,7 @@ and service uses the same configured route identity.
 
 With `"auth": "oauth"`, run `login` once per server. The proxy finds the server's sign-in page, opens it, and from then on renews the sign-in itself. It sends codes and tokens only to the server's own origin. If the server signs people in somewhere else, `login` names that origin, and you can allow it with `"authOrigins": ["https://login.example.com"]`.
 
-The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. A running proxy stops when the sign-in changes and needs a new start.
+The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. A running proxy stops within seconds when the sign-in changes and needs a new start.
 
 Without OAuth, use `tokenEnv` (the name of an environment variable) or `tokenCommand` (a program that prints the token) instead.
 
@@ -124,6 +124,8 @@ Your agent often needs the same server, for example to read the message an event
   }
 }
 ```
+
+Add `--config /path/to/config.json` to that command if your config is not in the default place.
 
 ## Targets
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,8 +7,9 @@ import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig } 
 import { McpClient } from "../src/mcp.ts";
 import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
+import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { limits, stopLeftover } from "../src/targets/process.ts";
+import { limits, stopGroup, stopLeftover } from "../src/targets/process.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
 import { fakeServer, feed, script, tempDir, until } from "./helpers.ts";
@@ -157,6 +158,29 @@ test("after a cancelled run, a detached program does not keep the proxy from exi
   assert.equal(code, 0); assert.match(out, /cancelled/); assert.equal(alive(Number(readFileSync(pid, "utf8"))), true, "it is not ours to stop");
 });
 
+test("a group of which only uncollected processes are left has ended", async (t) => {
+  limits.termMs = limits.killMs = 300; t.after(() => { limits.termMs = 10_000; limits.killMs = 5_000; });
+  // The parent never collects its child, which has its own group.
+  const parent = spawn("perl", ["-e", '$|=1; my $p=fork(); if(!$p){setpgrp(0,0); exit 0} select(undef,undef,undef,0.2); print "$p\\n"; sleep 30'], { stdio: ["ignore", "pipe", "ignore"] });
+  t.after(() => parent.kill("SIGKILL"));
+  const pid = Number(await new Promise((r) => parent.stdout.once("data", (d) => r(String(d)))));
+  assert.match(execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }), /^Z/);
+  await stopGroup(pid);
+});
+
+test("a run left over from a target that is no longer used is stopped before any other starts", async (t) => {
+  const dir = tempDir(t); const copy = join(dir, "copy"); const pidFile = join(dir, "old.pid");
+  const bin = script(dir, "c", `require("fs").copyFileSync(${JSON.stringify(pidFile)},${JSON.stringify(copy)});setInterval(()=>{},1000)`);
+  const old = createTarget(claude(bin, dir)).run([event()], { target: "old", signal, pidFile }); old.catch(() => {});
+  await until(() => existsSync(copy) && readFileSync(copy, "utf8") !== "", "running");
+  const { pid } = JSON.parse(readFileSync(copy, "utf8"));
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: "https://x.test/mcp" } }, targets: { now: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "now" }] });
+  const stop = new AbortController(); let before: boolean | undefined;
+  await new Proxy({ config, state: new State(join(dir, "state.json")), log() {}, target: () => ({ run: async () => ({}) }),
+    client: () => { before ??= alive(pid); stop.abort(); return new McpClient({ url: "https://x.test/mcp", token: async () => undefined }); } }).run(stop.signal);
+  assert.equal(before, false); assert.equal(existsSync(pidFile), false); await assert.rejects(old);
+});
+
 test("a program whose process cannot be noted never starts", async (t) => {
   const dir = tempDir(t); const ran = join(dir, "ran");
   const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
@@ -218,6 +242,7 @@ test("config refuses unsafe or misspelled settings", () => {
   parseConfig(base(ok));
   for (const [bad, why] of [
     [base({ ...ok, permissionMode: "bypassPermissions" }), /refused/],
+    [base({ ...ok, prompt: "é".repeat(50_001) }), /longer than 100 kB/],
     [base({ ...ok, promt: "x" }), /unknown setting "promt"/],
     [base(ok, "http://x.test/mcp"), /must use https/],
     [base({ ...ok, cwd: "relative" }), /full path/],

@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
@@ -20,6 +21,7 @@ export interface ProxyOptions {
   /** Tests shorten the waits. */
   minPollMs?: number;
   retryBaseMs?: number;
+  signInCheckMs?: number;
   now?(): number;
   /** Metadata-only diagnostics for the unattended service. */
   activity?(event: ServiceActivity): void;
@@ -61,6 +63,11 @@ export class Proxy {
   async run(outer: AbortSignal): Promise<void> {
     const failed = new AbortController();
     const signal = AbortSignal.any([outer, failed.signal]);
+    // Also for targets that are no longer used: their events may be queued for another one.
+    for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
+      if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
+    }
+    if (signal.aborted) return;
     const lost = this.o.state.reconcile(this.routes);
     if (lost) {
       this.o.activity?.({ kind: "dead-events", count: lost });
@@ -72,8 +79,20 @@ export class Proxy {
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
       ...[...used].map((name) => guard(this.workLoop(name, signal))),
+      guard(this.signInLoop(signal)),
     ]);
     if (first !== undefined) throw first;
+  }
+
+  /** Polls may be hours apart or have stopped for good, so look at the saved sign-ins on their own. */
+  private async signInLoop(signal: AbortSignal): Promise<void> {
+    const names = [...this.began().keys()];
+    if (!this.o.signIn || !names.length) return;
+    for (;;) {
+      await sleep(this.o.signInCheckMs ?? 5000, signal);
+      if (signal.aborted) return;
+      for (const name of names) this.checkSignIn(name);
+    }
   }
 
   private now(): number { return this.o.now?.() ?? Date.now(); }
@@ -128,7 +147,6 @@ export class Proxy {
     const checkSignIns = () => { for (const s of this.o.config.subscriptions) if (s.target === name) this.checkSignIn(s.server); };
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
-    if (await stopLeftover(pidFile)) log("warn", `${name}: stopped a run left over from before a crash`);
     while (!signal.aborted) {
       const at = state.nextAt(name);
       if (at === undefined || at > this.now()) {

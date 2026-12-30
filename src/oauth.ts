@@ -191,11 +191,11 @@ export class OAuth {
 
   private async locked<T>(work: () => Promise<T>): Promise<T> {
     privateDir(this.dir);
-    const end = Date.now() + limits.lockMs;
+    const end = performance.now() + limits.lockMs;
     for (;;) {
       const release = tryLock(this.dir, `${encodeURIComponent(this.name)}.lock`);
       if (release) { try { return await work(); } finally { release(); } }
-      if (Date.now() > end) throw new McpError(`${this.name}: another process is holding the sign-in`);
+      if (performance.now() > end) throw new McpError(`${this.name}: another process is holding the sign-in`);
       await new Promise((r) => setTimeout(r, 100));
     }
   }
