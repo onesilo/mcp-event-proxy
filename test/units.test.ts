@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig, type ServerConfig } from "../src/config.ts";
@@ -256,7 +256,7 @@ test("a group is not signalled again once it is gone, and a failed SIGKILL prove
 });
 
 test("a run left over from a target that is no longer used is stopped before any other starts", async (t) => {
-  const dir = tempDir(t); const copy = join(dir, "copy"); const pidFile = join(dir, "old.pid");
+  const dir = tempDir(t); const copy = join(dir, "copy"); mkdirSync(join(dir, "runs"), { mode: 0o700 }); const pidFile = join(dir, "runs", "old.pid");
   const bin = script(dir, "c", `require("fs").copyFileSync(${JSON.stringify(pidFile)},${JSON.stringify(copy)});setInterval(()=>{},1000)`);
   const old = createTarget(claude(bin, dir)).run([event()], { target: "old", signal, pidFile }); old.catch(() => {});
   await until(() => existsSync(copy) && readFileSync(copy, "utf8") !== "", "running");
@@ -556,4 +556,28 @@ test("a backward clock adjustment uses the earliest expiry of retained runs", (t
   const at = 1e12;
   state.startRun("t", [], at + 1_800_000); state.startRun("t", [], at);
   assert.equal(state.runAllowedAt("t", 2, at), at + 3_600_000);
+});
+
+test("names that mean something on every object are refused", () => {
+  const raw = ([server, target, id]: readonly string[]) => JSON.parse(`{"servers":{"${server}":{"url":"https://x.test/mcp"}},"targets":{"${target}":{"type":"command","command":["true"]}},"subscriptions":[{"id":"${id}","server":"${server}","event":"n","target":"${target}"}]}`);
+  parseConfig(raw(["s", "t", "a"]));
+  for (const bad of ["__proto__", "constructor"]) for (const names of [[bad, "t", "a"], ["s", bad, "a"], ["s", "t", bad]]) {
+    assert.throws(() => parseConfig(raw(names)), (e: Error) => e instanceof ConfigError && /cannot be used as a name/.test(e.message));
+  }
+});
+
+test("a prompt file that cannot be removed does not hide that the run is still going", async (t) => {
+  const dir = tempDir(t); const runs = join(dir, "runs"); mkdirSync(runs, { mode: 0o700 }); const pidFile = join(runs, "c.pid"); const started = join(dir, "started");
+  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
+  const before = { ...limits }; const kill = process.kill; let pid = 0;
+  const stop = new AbortController(); const run = createTarget(claude(bin, dir)).run([event()], { target: "c", signal: stop.signal, pidFile }); run.catch(() => {});
+  try {
+    await until(() => existsSync(started), "started"); pid = JSON.parse(readFileSync(pidFile, "utf8")).pid;
+    Object.assign(limits, { termMs: 50, authTermMs: 50, killMs: 50 }); process.kill = (() => true) as typeof process.kill;
+    chmodSync(runs, 0o500); stop.abort(); // no signal arrives, and nothing can be removed
+    await assert.rejects(run, StillRunningError);
+  } finally { // here, because the folder is removed before any later hook runs
+    process.kill = kill; Object.assign(limits, before); chmodSync(runs, 0o700);
+    if (pid > 1) process.kill(-pid, "SIGKILL");
+  }
 });

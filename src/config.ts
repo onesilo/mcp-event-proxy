@@ -138,6 +138,7 @@ export function parseConfig(raw: unknown): Config {
   const servers: Config["servers"] = {};
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
+    plainName(name, at);
     const s = obj(value, at);
     known(s, ["url", "auth", "authOrigins", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
@@ -159,7 +160,10 @@ export function parseConfig(raw: unknown): Config {
   }
 
   const targets: Config["targets"] = {};
-  for (const [name, value] of Object.entries(obj(root.targets, "targets"))) targets[name] = target(value, `targets.${name}`);
+  for (const [name, value] of Object.entries(obj(root.targets, "targets"))) {
+    plainName(name, `targets.${name}`);
+    targets[name] = target(value, `targets.${name}`);
+  }
 
   if (!Array.isArray(root.subscriptions) || root.subscriptions.length === 0) fail("subscriptions must be a list with at least one entry");
   const ids = new Set<string>();
@@ -168,6 +172,7 @@ export function parseConfig(raw: unknown): Config {
     const s = obj(value, at);
     known(s, ["id", "server", "event", "arguments", "target", "maxAgeMinutes"], at);
     const id = str(s.id, `${at}.id`);
+    plainName(id, `${at}.id`);
     if (ids.has(id)) fail(`${at}.id "${id}" is used twice`);
     ids.add(id);
     const server = str(s.server, `${at}.server`);
@@ -236,6 +241,9 @@ function instructions(v: unknown, at: string): string {
   if (Buffer.byteLength(s) > 100_000) fail(`${at} is longer than 100 kB; put the details in a file in the target's folder and tell the agent to read it`);
   return s;
 }
+
+/** Names are keys of plain objects, where "__proto__" and "constructor" already mean something. */
+function plainName(name: string, at: string): void { if (name in {}) fail(`${at}: "${name}" cannot be used as a name`); }
 
 function fail(message: string): never { throw new ConfigError(message); }
 function optional<T>(v: unknown, parse: (v: unknown) => T): T | undefined { return v === undefined ? undefined : parse(v); }

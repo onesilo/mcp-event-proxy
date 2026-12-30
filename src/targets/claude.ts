@@ -32,17 +32,17 @@ export class ClaudeTarget implements Target {
     // has a private state dir and clears crash leftovers on its next start.
     const scratch = ctx.pidFile ? undefined : mkdtempSync(join(tmpdir(), "mcp-event-prompt-"));
     const prompt = ctx.pidFile ? ctx.pidFile + ".prompt" : join(scratch!, "prompt");
-    let created = false;
     let run;
     try {
+      rmSync(prompt, { force: true }); // if an earlier cleanup failed
       const fd = openSync(prompt, "wx", 0o600);
-      created = true;
       try { writeFileSync(fd, system, "utf8"); } finally { closeSync(fd); }
       run = await runProcess(c.command, [...claudeArgs(c), "--append-system-prompt-file", prompt, ...(resume ? ["--resume", resume] : [])],
         { cwd: c.cwd, input, signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
     } finally {
-      if (created) rmSync(prompt, { force: true });
-      if (scratch) rmSync(scratch, { recursive: true, force: true });
+      // A failure here must not replace what happened to the run: "still running"
+      // has to stop the proxy. What stays behind is private and removed later.
+      try { rmSync(scratch ?? prompt, { recursive: true, force: true }); } catch { /* next run or start */ }
     }
     let output: ClaudeOutput | undefined;
     try { output = JSON.parse(run.stdout) as ClaudeOutput; } catch { /* reported below */ }

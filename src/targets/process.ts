@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readPrivate } from "../files.ts";
+import { checkPrivateDir, readPrivate } from "../files.ts";
 
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 
@@ -239,10 +239,15 @@ export async function stopLeftover(file: string): Promise<boolean> {
   return found;
 }
 
+/** Notes and prompts of runs. Nothing else is kept here, so all of it may be cleaned up. */
+export const runsDir = (stateDir: string): string => join(stateDir, "runs");
 
 /** The caller must hold the state lock. Stop every recorded group before
  * retiring temporary prompt files or starting any new work. */
-export async function stopLeftovers(dir: string, stopped?: (name: string) => void): Promise<void> {
+export async function stopLeftovers(stateDir: string, stopped?: (name: string) => void): Promise<void> {
+  const dir = runsDir(stateDir);
+  if (!existsSync(dir)) return;
+  checkPrivateDir(dir);
   for (const file of readdirSync(dir).filter((f) => f.endsWith(".pid"))) {
     if (await stopLeftover(join(dir, file))) stopped?.(decodeURIComponent(file.slice(0, -4)));
   }

@@ -3,7 +3,8 @@ import { type Config, type SubscriptionConfig, type TargetConfig, routes, target
 import { McpClient, McpError } from "./mcp.ts";
 import { SignInChangedError } from "./oauth.ts";
 import { type State, StorageError } from "./state.ts";
-import { StillRunningError, stopLeftovers } from "./targets/process.ts";
+import { privateDir } from "./files.ts";
+import { runsDir, StillRunningError, stopLeftovers } from "./targets/process.ts";
 import { withSignIns } from "./token.ts";
 import type { Route, Target } from "./types.ts";
 import { waitForPoll, type PollWake, type ServiceActivity } from "./service-activity.ts";
@@ -163,7 +164,9 @@ export class Proxy {
     const checkSignIns = () => { for (const server of given) this.checkSignIn(server); };
     const feeding = this.o.config.subscriptions.filter((s) => s.target === name).map((s) => s.server);
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
-    const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
+    const runs = runsDir(this.o.config.stateDir);
+    privateDir(runs);
+    const pidFile = join(runs, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {
       const at = state.nextAt(name, this.now());
       if (at === undefined || at > this.now()) {

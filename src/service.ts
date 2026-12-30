@@ -505,9 +505,12 @@ function approvedPins(dir: string, e: ServiceEnvironment): Pin[] {
   return saved.pins as Pin[];
 }
 
+const samePin = (a: Pin, b: Pin) => a.kind === b.kind && a.name === b.name && a.configured === b.configured;
+
+/** Also keeps those the config no longer has: their events and cursors are still there if they come back. */
 function rememberPins(manifest: Manifest, e: ServiceEnvironment): void {
-  ensureLocalState(manifest.stateDir, e);
-  writePrivate(approvedPinsFile(manifest.stateDir), JSON.stringify({ version: 1, pins: manifest.pins }) + "\n", e.uid);
+  const removed = approvedPins(manifest.stateDir, e).filter((old) => !manifest.pins.some((pin) => samePin(old, pin)));
+  writePrivate(approvedPinsFile(manifest.stateDir), JSON.stringify({ version: 1, pins: [...manifest.pins, ...removed] }) + "\n", e.uid);
 }
 
 export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
@@ -537,12 +540,12 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
     rememberPins(manifest, e);
     return { changed: false, environmentWarning };
   }
-  const priorPins = active?.manifest.pins ?? approvedPins(manifest.stateDir, e);
+  const priorPins = [...(active?.manifest.pins ?? []), ...approvedPins(manifest.stateDir, e)];
   // Routes use the written config to stay compatible with foreground runs.
   // If reinstall resolves an unchanged bare command somewhere else, ask
   // before carrying its old cursor, queue or conversation into that program.
   if (!adopt && manifest.pins.some((pin) => {
-    const old = priorPins.find((p) => p.kind === pin.kind && p.name === pin.name && p.configured === pin.configured);
+    const old = priorPins.find((p) => samePin(p, pin));
     return old && (old.executable !== pin.executable || (pin.kind === "token" && old.cwd !== pin.cwd));
   })) {
     throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");

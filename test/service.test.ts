@@ -328,7 +328,8 @@ test("uninstall stops recorded leftover work and refuses to report success while
   try { await assert.rejects(uninstallService(e), /already running/); }
   finally { lock(); }
   assert.ok(existsSync(paths(home).plist), "installation retained when cleanup was not proven");
-  const pidFile = join(state, "old.pid"), started = join(home, "started");
+  mkdirSync(join(state, "runs"), { mode: 0o700 }); writeFileSync(join(state, "other.pid"), "not ours");
+  const pidFile = join(state, "runs", "old.pid"), started = join(home, "started");
   const command = script(home, "leftover", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
   const stop = new AbortController();
   const run = runProcess(command, [], { cwd: home, pidFile, signal: stop.signal, input: "" });
@@ -340,6 +341,7 @@ test("uninstall stops recorded leftover work and refuses to report success while
   await run;
   assert.throws(() => process.kill(pid, 0), /ESRCH/);
   assert.equal(existsSync(pidFile), false); assert.equal(existsSync(pidFile + ".prompt"), false);
+  assert.equal(readFileSync(join(state, "other.pid"), "utf8"), "not ours");
   assert.equal(existsSync(paths(home).plist), false);
 });
 
@@ -745,4 +747,15 @@ test("a failing service whose folder cannot be used gives one notice, not one pe
   start(); assert.deepEqual(notices, []);
   for (let i = 0; i < 3; i++) start(new ServiceLog(join(spareDir, "service.log"), uid));
   assert.deepEqual(notices, ["service-failed"]);
+});
+
+test("a server that was removed and comes back still needs adoption for another program", (t) => {
+  const f = fixture(t); if (!f) return; const { config, writeConfig, file, e, home } = f; const servers = config.servers as any;
+  servers.other = { url: "https://other.test/mcp", tokenCommand: ["agent", "x"] }; writeConfig(); installService(file, e);
+  const { other } = servers; delete servers.other; writeConfig(); assert.equal(installService(file, e).changed, true);
+  const second = join(home, "second"); mkdirSync(second, { mode: 0o700 }); writeFileSync(join(second, "agent"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const first = e.path; e.path = second; servers.other = other;
+  config.servers.s.tokenCommand[0] = config.targets.a.command[0] = join(first, "agent"); // these do not change
+  writeConfig(); assert.throws(() => installService(file, e), /--adopt/);
+  assert.equal(installService(file, e, true).changed, true);
 });
