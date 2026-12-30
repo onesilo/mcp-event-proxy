@@ -3,6 +3,9 @@ import { dirname } from "node:path";
 import { ensureDirectory, ownedFile, type NotificationKind } from "./service.ts";
 import type { ServiceActivity } from "./service-activity.ts";
 
+/** A failure may last all night: one notice an hour is enough. */
+const REPEAT_MS = 60 * 60_000;
+
 type Lifecycle = { kind: "service-started" | "service-stopped" | "service-failed" }
   | { kind: "service-blocked"; reason: "process" | "storage" };
 export type Diagnostic = ServiceActivity | Lifecycle;
@@ -45,7 +48,7 @@ export class ServiceLog {
     const suffix = kind === "service-blocked" ? ".blocked" : kind === "service-failed" ? ".failed" : ".unauthorized";
     const marker = this.file + suffix;
     ensureDirectory(dirname(this.file), this.uid);
-    if (exists(marker) && now - ownedFile(marker, this.uid).mtimeMs < 5 * 60_000) return false;
+    if (exists(marker) && now - ownedFile(marker, this.uid).mtimeMs < REPEAT_MS) return false;
     const fd = openSync(marker, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
       const st = fstatSync(fd);
@@ -92,7 +95,7 @@ export function reporter(log: ServiceLog, notify: (kind: NotificationKind) => vo
         try { if (!log.shouldNotify(kind, now)) return; }
         catch {
           // If persistence is unavailable, still notify but throttle within this process.
-          if (now - (lastNotice.get(kind) ?? -Infinity) < 5 * 60_000) return;
+          if (now - (lastNotice.get(kind) ?? -Infinity) < REPEAT_MS) return;
         }
         lastNotice.set(kind, now);
       }

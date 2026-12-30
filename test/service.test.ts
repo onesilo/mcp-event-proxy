@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,7 +9,7 @@ import {
 } from "../src/service.ts";
 import { ServiceLog, reporter } from "../src/service-log.ts";
 import { WakeMonitor, waitForPoll, type ServiceActivity } from "../src/service-activity.ts";
-import { tempDir, until } from "./helpers.ts";
+import { fakeServer, tempDir, until } from "./helpers.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
 import { acquireLock } from "../src/lock.ts";
@@ -69,6 +69,8 @@ test("service install/status/uninstall are idempotent, per-user and preserve eve
   assert.equal(manifest.pins.length, 2);
   for (const pin of manifest.pins) assert.equal(pin.executable, tool);
   assert.ok(manifest.node.startsWith("/"));
+  // The agent gets the person's PATH, but no relative entries.
+  assert.deepEqual(createManifest(file, { ...e, path: `${e.path}:./here:/opt/tools/bin` }).path, [e.path, "/opt/tools/bin"]);
   assert.ok(spec.includes("cli &lt;&amp;&gt;.js"));
   assert.ok(spec.includes("bin with &amp; &lt;spaces&gt;"));
   assert.ok(spec.includes("<key>RunAtLoad</key><true/>"));
@@ -210,7 +212,7 @@ test("token-command credential variables trigger an install warning without copy
   assert.doesNotMatch(readFileSync(p.manifest, "utf8"), /VAULT_KEY/);
   const configured = configuredService(readManifest(e), e);
   assert.deepEqual(configured.config.servers.s?.tokenCommandEnv, ["VAULT_KEY"]);
-  assert.deepEqual(configured.routeMap, routes(parseConfig(JSON.parse(readFileSync(file, "utf8")))));
+  assert.deepEqual(routes(configured.written), routes(parseConfig(JSON.parse(readFileSync(file, "utf8")))));
 });
 
 test("rotating service logs contain only fixed metadata even with content-bearing errors", (t) => {
@@ -335,10 +337,10 @@ test("resolved service executables use the same route as foreground and keep its
   const f = fixture(t);
   if (!f) return;
   const manifest = createManifest(f.file, f.e);
-  const { config, routeMap } = configuredService(manifest, { ...f.e, path: "/usr/bin:/bin" });
+  const { config, written } = configuredService(manifest, { ...f.e, path: "/usr/bin:/bin" });
   const raw = parseConfig(f.config);
   const foreground = routes(raw);
-  assert.deepEqual(routeMap, foreground); // before absolute execution paths
+  assert.deepEqual(routes(written), foreground); // before absolute execution paths
   assert.notDeepEqual(routes(config), foreground); // target and token programs were pinned
   const state = new State(join(config.stateDir, "state.json"));
   const route = foreground.get("private")!;
@@ -354,7 +356,7 @@ test("resolved service executables use the same route as foreground and keep its
   t.after(release);
   assert.throws(() => acquireLock(config.stateDir), /already running/);
   const run = new Proxy({
-    config, state, routeMap,
+    config, state, routeConfig: written,
     client: () => ({
       async poll() { return { events: [], cursor: "c", truncated: false, hasMore: false, nextPollMs: 120_000 }; },
     }) as unknown as McpClient,
@@ -410,7 +412,7 @@ test("fatal storage and process uncertainty are safely logged and notified, thro
   make()(serviceFailure(new StillRunningError("PRIVATE PID FILE AND EVENT")));
   make()(serviceFailure(new StorageError("PRIVATE FILE ERROR")));
   assert.deepEqual(notices, ["service-blocked"], "restart notice is throttled");
-  const old = new Date(Date.now() - 6 * 60_000);
+  const old = new Date(Date.now() - 61 * 60_000);
   utimesSync(log + ".blocked", old, old);
   make()(serviceFailure(new StorageError("PRIVATE FILE ERROR")));
   assert.deepEqual(notices, ["service-blocked", "service-blocked"]);
@@ -433,14 +435,14 @@ test("startup/runtime service failures and refused credentials notify independen
   make()({ kind: "poll-failed", unauthorized: true });
   make()({ kind: "poll-failed", unauthorized: false });
   assert.deepEqual(noticed, ["service-failed", "poll-unauthorized"]);
-  const old = new Date(Date.now() - 6 * 60_000);
+  const old = new Date(Date.now() - 61 * 60_000);
   utimesSync(file + ".failed", old, old);
   utimesSync(file + ".unauthorized", old, old);
   make()({ kind: "service-failed" });
   make()({ kind: "poll-failed", unauthorized: true });
   assert.deepEqual(noticed, ["service-failed", "poll-unauthorized", "service-failed", "poll-unauthorized"]);
   assert.match(notificationArguments("service-failed")[1]!, /service status/);
-  assert.match(notificationArguments("poll-unauthorized")[1]!, /token or token command/);
+  assert.match(notificationArguments("poll-unauthorized")[1]!, /Sign in again .* or check its token/);
   assert.doesNotMatch(readFileSync(file, "utf8"), /PRIVATE/);
   assert.equal(statSync(file + ".failed").mode & 0o777, 0o600);
   assert.equal(statSync(file + ".unauthorized").mode & 0o777, 0o600);
@@ -449,4 +451,34 @@ test("startup/runtime service failures and refused credentials notify independen
 test("local filesystem check accepts an isolated Mac directory", { skip: process.platform !== "darwin" }, (t) => {
   // No launchctl or installation: only df in an isolated local temp directory.
   assert.equal(serviceEnvironment().localDirectory(tempDir(t)), true);
+});
+
+test("the real service uses the OAuth sign-in, and starts over when it changes", { skip: process.platform !== "darwin" }, async (t) => {
+  const f = fixture(t);
+  if (!f) return;
+  const { e, home, file, state, config } = f;
+  const seen: (string | undefined)[] = [];
+  const server = await fakeServer(t, (rpc) => {
+    seen.push(rpc.headers.authorization);
+    return { result: { events: [{ eventId: `e${seen.length}`, name: "custom" }], cursor: "c", nextPollMs: 1 } };
+  });
+  writeFileSync(file, JSON.stringify({
+    ...config, servers: { s: { url: server.url, auth: "oauth" } }, targets: { a: { ...config.targets.a, batchSeconds: 3600 } },
+  }), { mode: 0o600 });
+  mkdirSync(join(state, "auth"), { recursive: true, mode: 0o700 });
+  const signIn = (id: string) => writeFileSync(join(state, "auth", "s.json"), JSON.stringify({ version: 1, signIn: id, serverUrl: server.url, accessToken: `token-${id}` }), { mode: 0o600 });
+  signIn("one");
+  const p = paths(home);
+  mkdirSync(p.dir, { recursive: true, mode: 0o700 });
+  writeFileSync(p.manifest, JSON.stringify(createManifest(file, e)), { mode: 0o600 });
+  const service = spawn(process.execPath, [new URL("../src/cli.ts", import.meta.url).pathname, "service-run"], { env: { ...process.env, HOME: home }, stdio: "ignore" });
+  t.after(() => service.kill("SIGKILL"));
+  const exited = new Promise((done) => service.once("exit", done));
+  const queue = () => existsSync(join(state, "state.json")) ? JSON.parse(readFileSync(join(state, "state.json"), "utf8")).queue : [];
+  await until(() => queue().length > 0, "the first event is saved");
+  signIn("two");
+  assert.equal(await exited, 0);
+  assert.ok(seen.every((token) => token === "Bearer token-one"));
+  const log = readFileSync(p.log, "utf8");
+  assert.match(log, /service-stopped/); assert.doesNotMatch(log, /service-failed|token-/);
 });

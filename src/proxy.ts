@@ -1,17 +1,22 @@
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
+import { SignInChangedError } from "./oauth.ts";
 import { type State, StorageError } from "./state.ts";
 import { StillRunningError, stopLeftover } from "./targets/process.ts";
+import { withSignIns } from "./token.ts";
 import type { Route, Target } from "./types.ts";
 import { waitForPoll, type PollWake, type ServiceActivity } from "./service-activity.ts";
 
 export interface ProxyOptions {
   config: Config;
   state: State;
-  client(server: string): McpClient;
+  /** `signIn` is the OAuth sign-in this start began with, null for none. Its tokens must come from that one. */
+  client(server: string, signIn?: string | null): McpClient;
   target(name: string, config: TargetConfig): Target;
   log(level: "info" | "warn" | "error", message: string): void;
+  /** The OAuth sign-in a server has now, if it uses one. */
+  signIn?(server: string): string | undefined;
   /** Tests shorten the waits. */
   minPollMs?: number;
   retryBaseMs?: number;
@@ -20,7 +25,7 @@ export interface ProxyOptions {
   activity?(event: ServiceActivity): void;
   pollWake?: PollWake;
   /** The service pins executable paths for execution, but keeps the written configuration's routes. */
-  routeMap?: ReadonlyMap<string, Route>;
+  routeConfig?: Config;
 }
 
 const MAX_RETRY_MS = 30 * 60_000;
@@ -30,7 +35,23 @@ export class Proxy {
   private readonly o: ProxyOptions;
   private readonly wakes = new Map<string, () => void>();
   private readonly routes: Map<string, Route>;
-  constructor(options: ProxyOptions) { this.o = options; this.routes = new Map(options.routeMap ?? routes(options.config)); }
+  private readonly signIns = new Map<string, string | undefined>();
+  constructor(options: ProxyOptions) {
+    this.o = options;
+    for (const name of Object.keys(options.config.servers)) this.signIns.set(name, options.signIn?.(name));
+    this.routes = routes(options.routeConfig ?? options.config, (name) => this.signIns.get(name));
+  }
+
+  /** The sign-in of each OAuth server when this proxy started. */
+  private began(): Map<string, string | null> {
+    return new Map([...this.signIns].filter(([name]) => this.o.config.servers[name]!.auth === "oauth").map(([name, id]) => [name, id ?? null]));
+  }
+
+  private checkSignIn(server: string): void {
+    if (this.o.signIn && this.o.signIn(server) !== this.signIns.get(server)) {
+      throw new SignInChangedError(`the sign-in for ${server} changed; start again to use it`);
+    }
+  }
 
   /**
    * Runs until `signal` aborts. Events in progress then stay queued. If one
@@ -59,7 +80,7 @@ export class Proxy {
 
   private async pollLoop(sub: SubscriptionConfig, signal: AbortSignal): Promise<void> {
     const { state, log } = this.o;
-    const client = this.o.client(sub.server);
+    const client = this.o.client(sub.server, this.began().get(sub.server));
     const route = this.routes.get(sub.id)!;
     state.subscription(sub.id, route.source);
     let failures = 0;
@@ -71,6 +92,7 @@ export class Proxy {
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
         }, signal);
+        this.checkSignIn(sub.server);
         const added = state.recordPoll(sub.id, route, poll);
         this.o.activity?.({ kind: "poll", count: added });
         if (failures) log("info", `${sub.id}: connected again`);
@@ -79,7 +101,8 @@ export class Proxy {
         const floor = this.o.minPollMs ?? 1000;
         wait = poll.hasMore ? floor : Math.max(floor, poll.nextPollMs);
       } catch (err) {
-        if (err instanceof StorageError) throw err;
+        if (err instanceof StorageError || err instanceof SignInChangedError) throw err;
+        this.checkSignIn(sub.server);
         if (signal.aborted) return;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
@@ -101,7 +124,8 @@ export class Proxy {
     const { state, log } = this.o;
     const config = this.o.config.targets[name]!;
     const target = this.o.target(name, config);
-    const env = targetEnv(this.o.config);
+    const env = withSignIns(targetEnv(this.o.config), this.began());
+    const checkSignIns = () => { for (const s of this.o.config.subscriptions) if (s.target === name) this.checkSignIn(s.server); };
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
     const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
     if (await stopLeftover(pidFile)) log("warn", `${name}: stopped a run left over from before a crash`);
@@ -123,6 +147,7 @@ export class Proxy {
       const events = state.ready(name, this.now(), config.maxBatch);
       if (!events.length) continue;
       const keys = events.map((e) => e.key);
+      checkSignIns();
       state.startRun(name, keys, this.now());
       this.o.activity?.({ kind: "run-started", count: events.length });
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
@@ -136,6 +161,7 @@ export class Proxy {
         if (err instanceof StillRunningError) throw err;
         // Stopping the proxy is not the event's fault: keep it, count nothing.
         if (signal.aborted) return;
+        checkSignIns();
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
         this.o.activity?.({ kind: "run-failed" });
@@ -144,6 +170,8 @@ export class Proxy {
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
         continue;
       }
+      // The agent may have lost its access half way: keep the events, for the person to decide.
+      checkSignIns();
       if (result.sessionId) state.setSession(name, destination, result.sessionId);
       state.complete(keys);
       this.o.activity?.({ kind: "run-finished" });

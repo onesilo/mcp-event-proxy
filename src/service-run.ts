@@ -5,10 +5,11 @@ import { WakeMonitor } from "./service-activity.ts";
 import { configuredService, notifyDesktop, paths, readManifest, serviceEnvironment } from "./service.ts";
 import { ServiceLog, reporter, type Diagnostic } from "./service-log.ts";
 import { acquireLock } from "./lock.ts";
+import { SignInChangedError } from "./oauth.ts";
 import { State, StorageError } from "./state.ts";
 import { StillRunningError } from "./targets/process.ts";
 import { createTarget } from "./targets/index.ts";
-import { readToken } from "./token.ts";
+import { readToken, signInOf } from "./token.ts";
 
 /** Reduce fatal errors to fixed metadata; do not expose their messages or paths. */
 export function serviceFailure(error: unknown): Diagnostic {
@@ -30,7 +31,7 @@ export async function runService(): Promise<void> {
     report(serviceFailure(error));
     throw new Error("Background service could not start.");
   }
-  const { config, routeMap } = service;
+  const { config, written } = service;
   const stop = new AbortController();
   const abort = () => stop.abort();
   process.once("SIGINT", abort);
@@ -42,18 +43,21 @@ export async function runService(): Promise<void> {
     await new Proxy({
       config,
       state: new State(join(config.stateDir, "state.json")),
-      client(name) {
+      signIn: (name) => signInOf(name, config.servers[name]!, config.stateDir),
+      client(name, began) {
         const server = config.servers[name]!;
-        return new McpClient({ url: server.url, token: () => readToken(name, server) });
+        return new McpClient({ url: server.url, token: (rejected) => readToken(name, server, config.stateDir, rejected, began) });
       },
       target: (_name, target) => createTarget(target),
       log() { /* Never persist the normal CLI's potentially content-bearing strings. */ },
       activity: report,
       pollWake: wake,
-      routeMap,
+      routeConfig: written,
     }).run(stop.signal);
     report({ kind: "service-stopped" });
   } catch (error) {
+    // Not a failure: launchd starts it again, with the new sign-in.
+    if (error instanceof SignInChangedError) { report({ kind: "service-stopped" }); return; }
     report(serviceFailure(error));
     // launchd will restart the program; do not print the error's content.
     throw new Error("Background service stopped unexpectedly.");

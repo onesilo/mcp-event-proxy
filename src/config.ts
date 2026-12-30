@@ -10,6 +10,10 @@ export interface ServerConfig {
   tokenEnv?: string;
   /** Program that prints the bearer token, e.g. a password manager's CLI. */
   tokenCommand?: string[];
+  /** Sign in with `mcp-event-proxy login <server>`. */
+  auth?: "oauth";
+  /** Other origins that may take part in signing in. Only the server's own origin may without this. */
+  authOrigins?: string[];
   /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
   tokenCommandEnv?: string[];
 }
@@ -86,18 +90,21 @@ const identity = (parts: unknown[]) => createHash("sha256").update(JSON.stringif
 /**
  * Where each subscription's events come from and go to, including whose sign-in
  * is used: another account is another source or destination. Prompts, models
- * and limits can change freely.
+ * and limits can change freely. `signIn` names the current OAuth sign-in of a
+ * server. A Claude conversation belongs to the sign-ins it was fed from.
  */
-export function routes(config: Config): Map<string, Route> {
+export function routes(config: Config, signIn: (server: string) => string | undefined = () => undefined): Map<string, Route> {
+  const feeding = (target: string) => [...new Set(config.subscriptions.filter((s) => s.target === target).map((s) => s.server))]
+    .sort().map((server) => signIn(server) ?? null);
   return new Map(config.subscriptions.map((s) => {
     const t = config.targets[s.target]!;
     const from = config.servers[s.server]!;
     const destination = t.type === "webhook" ? [t.type, t.url, t.secretEnv ?? null]
       : t.type === "command" ? [t.type, t.cwd, t.command]
-        : [t.type, t.cwd, t.command, t.mcpConfig ?? null];
+        : [t.type, t.cwd, t.command, t.mcpConfig ?? null, feeding(s.target)];
     return [s.id, {
       target: s.target,
-      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.tokenCommandEnv ?? null, s.event, s.arguments]),
+      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.tokenCommandEnv ?? null, from.auth ?? null, signIn(s.server) ?? null, s.event, s.arguments]),
       destination: identity(destination),
     }];
   }));
@@ -127,12 +134,19 @@ export function parseConfig(raw: unknown): Config {
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     const s = obj(value, at);
-    known(s, ["url", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
+    known(s, ["url", "auth", "authOrigins", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
-    if (s.tokenEnv !== undefined && s.tokenCommand !== undefined) fail(`${at}: use tokenEnv or tokenCommand, not both`);
+    if ([s.auth, s.tokenEnv, s.tokenCommand].filter((v) => v !== undefined).length > 1) fail(`${at}: use one of auth, tokenEnv and tokenCommand`);
+    if (s.auth !== undefined && s.auth !== "oauth") fail(`${at}.auth must be "oauth"`);
+    if (s.authOrigins !== undefined && s.auth === undefined) fail(`${at}.authOrigins needs "auth": "oauth"`);
     if (s.tokenCommandEnv !== undefined && s.tokenCommand === undefined) fail(`${at}.tokenCommandEnv needs tokenCommand`);
     servers[name] = {
       url,
+      auth: s.auth as "oauth" | undefined,
+      authOrigins: optional(s.authOrigins, (v) => list(v, `${at}.authOrigins`).map((o) => {
+        if (new URL(httpUrl(o, `${at}.authOrigins`)).origin !== o) fail(`${at}.authOrigins: write only the origin, like https://login.example.com`);
+        return o;
+      })),
       tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
       tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
       tokenCommandEnv: optional(s.tokenCommandEnv, (v) => list(v, `${at}.tokenCommandEnv`)),

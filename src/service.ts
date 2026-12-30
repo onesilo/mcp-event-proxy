@@ -34,6 +34,8 @@ export interface Manifest {
   node: string;
   cli: string;
   pins: Pin[];
+  /** Where the agent looks for programs: launchd itself would give it almost nothing. */
+  path: string[];
 }
 
 export interface ServiceEnvironment {
@@ -228,19 +230,21 @@ export function createManifest(configFile: string, e: ServiceEnvironment): Manif
   return {
     version: 1, configPath, configStamp: `${st.ino}:${st.size}:${st.mtimeMs}`, stateDir: config.stateDir,
     node: nodeProgram(e), cli, pins: pinCommands(config, e),
+    path: e.path.split(delimiter).filter(isAbsolute),
   };
 }
 
 /** A changed configured program requires another explicit install; no PATH fallback in the daemon. */
-export function configuredService(manifest: Manifest, e: ServiceEnvironment): { config: Config; routeMap: Map<string, Route> } {
+export function configuredService(manifest: Manifest, e: ServiceEnvironment): { config: Config; written: Config } {
   checkPlatform(e);
-  if (manifest.version !== 1 || !isAbsolute(manifest.configPath) || !Array.isArray(manifest.pins)) {
+  if (manifest.version !== 1 || !isAbsolute(manifest.configPath) || !Array.isArray(manifest.pins)
+    || !Array.isArray(manifest.path)) {
     throw new Error("Invalid service manifest. Reinstall the service.");
   }
   const config = loadPrivateConfig(manifest.configPath, e);
   // Route identity must be identical to a foreground run of the same written
   // config. Resolving PATH is an execution detail, not a change of destination.
-  const routeMap = routes(config);
+  const written = structuredClone(config);
   if (config.stateDir !== manifest.stateDir) throw new Error("State directory changed. Reinstall the service.");
   ensureLocalState(config.stateDir, e);
   for (const name of ["state.json", "lock.db"]) {
@@ -266,7 +270,7 @@ export function configuredService(manifest: Manifest, e: ServiceEnvironment): { 
     if (server.tokenCommand) server.tokenCommand[0] = use("token", name, server.tokenCommand[0]!);
   }
   if (expected.size) throw new Error("Configured programs changed. Reinstall the service.");
-  return { config, routeMap };
+  return { config, written };
 }
 
 function xml(text: string): string {
@@ -277,7 +281,7 @@ function xml(text: string): string {
 
 export function plist(manifest: Manifest): string {
   const args = [manifest.node, manifest.cli, "service-run"].map((s) => `    <string>${xml(s)}</string>`).join("\n");
-  const path = [...new Set([dirname(manifest.node), ...manifest.pins.map((p) => dirname(p.executable)), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
+  const path = [...new Set([dirname(manifest.node), ...manifest.pins.map((p) => dirname(p.executable)), ...manifest.path, "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -411,7 +415,7 @@ export function notificationArguments(kind: NotificationKind): string[] {
       : kind === "service-failed"
         ? "The background service failed. Run mcp-event-proxy service status and check its log; reinstall if the config changed."
         : kind === "poll-unauthorized"
-          ? "A server refused its credentials. Check the token or token command, then run mcp-event-proxy status."
+          ? "A server refused its credentials. Sign in again with mcp-event-proxy login, or check its token."
           : "A subscription stopped. Run mcp-event-proxy status.";
   return ["-e", `display notification "${message}" with title "MCP Event Proxy"`];
 }
