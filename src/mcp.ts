@@ -137,7 +137,8 @@ interface RpcMessage {
 
 /** The answer to our own request. A stream may carry other messages first. */
 function parseBody(text: string, type: string, id: number): RpcMessage | undefined {
-  const bodies = type.includes("text/event-stream")
+  const stream = type.includes("text/event-stream");
+  const bodies = stream
     ? text.split(/\r?\n\r?\n/).map((block) =>
         block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n"))
     : [text];
@@ -145,7 +146,7 @@ function parseBody(text: string, type: string, id: number): RpcMessage | undefin
     if (!body) continue;
     try {
       const message = JSON.parse(body) as RpcMessage;
-      const ours = message?.id === id || (message?.id == null && message?.error);
+      const ours = message?.id === id || (!stream && message?.id == null && message?.error);
       if (message?.jsonrpc === "2.0" && ours && (message.result || message.error)) return message;
     } catch { /* not JSON: handled by the caller */ }
   }

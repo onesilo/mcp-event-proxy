@@ -98,7 +98,7 @@ test("a run is over only when a child that ignores SIGTERM is gone too", async (
 test("a leftover run is stopped only when it is certain that it is ours", async (t) => {
   limits.termMs = 200; t.after(() => { limits.termMs = 10_000; });
   const dir = tempDir(t); const pidFile = join(dir, "c.pid");
-  const note = (pid: number, startedAt: string) => writeFileSync(pidFile, JSON.stringify({ pid, startedAt, savedAt: Date.now() }));
+  const note = (pid: number, startedAt: string, extra: object = {}) => writeFileSync(pidFile, JSON.stringify({ pid, startedAt, ...extra }));
   // The parent is gone and only its child is left: that could be anyone's group.
   const parent = spawn(stubborn(dir, "process.exit(0)"), [], { detached: true, stdio: "ignore" });
   const exited = new Promise((r) => parent.once("exit", r));
@@ -113,6 +113,50 @@ test("a leftover run is stopped only when it is certain that it is ours", async 
   assert.equal(alive(other.pid!), true); assert.equal(existsSync(pidFile), false);
 });
 
+test("a note from before a restart of the computer is dropped; a changed clock is not a restart", async (t) => {
+  const dir = tempDir(t); const pidFile = join(dir, "c.pid"); const copy = join(dir, "copy");
+  const bin = script(dir, "c", `require("fs").copyFileSync(${JSON.stringify(pidFile)},${JSON.stringify(copy)});setInterval(()=>{},1000)`);
+  const stop = new AbortController();
+  const run = createTarget(claude(bin, dir)).run([event()], { target: "c", signal: stop.signal, pidFile });
+  run.catch(() => {});
+  await until(() => existsSync(copy) && readFileSync(copy, "utf8") !== "", "running");
+  const saved = JSON.parse(readFileSync(copy, "utf8")); assert.ok(saved.boot); assert.ok(saved.startedAt);
+  writeFileSync(pidFile, JSON.stringify({ ...saved, boot: "another" }));
+  assert.equal(await stopLeftover(pidFile), false); assert.equal(alive(saved.pid), true);
+  // Written under another clock, locale and time zone, it is still recognized and stopped.
+  const before = { TZ: process.env.TZ, LC_ALL: process.env.LC_ALL };
+  process.env.TZ = "Asia/Tokyo"; process.env.LC_ALL = "de_DE.UTF-8";
+  t.after(() => { for (const [k, v] of Object.entries(before)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  writeFileSync(pidFile, JSON.stringify(saved));
+  assert.equal(await stopLeftover(pidFile), true); assert.equal(alive(saved.pid), false);
+  stop.abort(); await assert.rejects(run);
+});
+
+test("a detached program that keeps the output open does not hold up the run", async (t) => {
+  limits.drainMs = 100; t.after(() => { limits.drainMs = 2_000; });
+  const dir = tempDir(t); const pid = join(dir, "pid");
+  const bin = script(dir, "c", `const c=require("child_process").spawn("/bin/sleep",["30"],{detached:true,stdio:["ignore","inherit","inherit"]});c.unref();require("fs").writeFileSync(${JSON.stringify(pid)},String(c.pid));
+    console.log(JSON.stringify({type:"result",subtype:"success",session_id:"x",is_error:false}));process.exit(0)`);
+  t.after(() => { try { process.kill(Number(readFileSync(pid, "utf8")), "SIGKILL"); } catch { /* gone */ } });
+  assert.equal((await createTarget(claude(bin, dir)).run([event()], { target: "c", signal })).sessionId, "x");
+});
+
+test("after a cancelled run, a detached program does not keep the proxy from exiting", async (t) => {
+  const dir = tempDir(t); const pid = join(dir, "pid");
+  const bin = script(dir, "c", `const c=require("child_process").spawn("/bin/sleep",["30"],{detached:true,stdio:["ignore","inherit","inherit"]});require("fs").writeFileSync(${JSON.stringify(pid)},String(c.pid));setInterval(()=>{},1000)`);
+  t.after(() => { try { process.kill(Number(readFileSync(pid, "utf8")), "SIGKILL"); } catch { /* gone */ } });
+  const main = join(dir, "main.mjs");
+  writeFileSync(main, `import { existsSync, readFileSync } from "node:fs";
+    import { runProcess } from ${JSON.stringify(new URL("../src/targets/process.ts", import.meta.url).href)};
+    const stop = new AbortController();
+    const wait = setInterval(() => { if (existsSync(${JSON.stringify(pid)}) && readFileSync(${JSON.stringify(pid)}, "utf8")) { clearInterval(wait); stop.abort(); } }, 10);
+    await runProcess(${JSON.stringify(bin)}, [], { cwd: ${JSON.stringify(dir)}, input: "", signal: stop.signal }).catch(() => console.log("cancelled"));`);
+  const proxy = spawn(process.execPath, [main], { stdio: ["ignore", "pipe", "ignore"] }); t.after(() => proxy.kill("SIGKILL"));
+  let out = ""; proxy.stdout.on("data", (d) => { out += d; });
+  const code = await Promise.race([new Promise((r) => proxy.once("exit", r)), new Promise((r) => { setTimeout(r, 10_000, "still running").unref(); })]);
+  assert.equal(code, 0); assert.match(out, /cancelled/); assert.equal(alive(Number(readFileSync(pid, "utf8"))), true, "it is not ours to stop");
+});
+
 test("a program whose process cannot be noted never starts", async (t) => {
   const dir = tempDir(t); const ran = join(dir, "ran");
   const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
@@ -124,13 +168,13 @@ test("a program whose process cannot be noted never starts", async (t) => {
 test("a program we start does not get the proxy's own credentials", async (t) => {
   const dir = tempDir(t);
   const config = parseConfig({
-    servers: { s: { url: "https://x.test/mcp", tokenEnv: "MY_TOKEN" } }, targets: { c: { type: "command", command: ["x"] }, w: { type: "webhook", url: "https://x.test", secretEnv: "MY_SECRET" } },
+    servers: { s: { url: "https://x.test/mcp", tokenEnv: "MY_TOKEN" }, v: { url: "https://v.test/mcp", tokenCommand: ["vault"], tokenCommandEnv: ["VAULT_KEY"] } }, targets: { c: { type: "command", command: ["x"] }, w: { type: "webhook", url: "https://x.test", secretEnv: "MY_SECRET" } },
     subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }],
   });
-  const env = targetEnv(config, { MY_TOKEN: "1", MY_SECRET: "2", OTHER: "3", PATH: process.env.PATH });
-  const bin = script(dir, "c", `console.log(JSON.stringify([process.env.MY_TOKEN,process.env.MY_SECRET,process.env.OTHER]))`);
+  const env = targetEnv(config, { MY_TOKEN: "1", MY_SECRET: "2", VAULT_KEY: "4", OTHER: "3", PATH: process.env.PATH });
+  const bin = script(dir, "c", `console.log(JSON.stringify([process.env.MY_TOKEN,process.env.MY_SECRET,process.env.VAULT_KEY,process.env.OTHER]))`);
   const command = parseConfig({ servers: { s: { url: "https://x.test/mcp" } }, targets: { c: { type: "command", command: [bin] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] }).targets.c!;
-  assert.equal((await createTarget(command).run([event()], { target: "c", signal, env })).summary, '[null,null,"3"]');
+  assert.equal((await createTarget(command).run([event()], { target: "c", signal, env })).summary, '[null,null,null,"3"]');
 });
 
 test("an event cannot overwrite our own fields", async (t) => {
@@ -154,7 +198,7 @@ test("a malformed poll is an error, and another message in the stream is not the
   globalThis.fetch = async (_u, init) => {
     const { id } = JSON.parse(String(init!.body));
     const block = (m: object) => `data: ${JSON.stringify({ jsonrpc: "2.0", ...m })}\n\n`;
-    return new Response(block({ id: id + 50, result: { events: [], cursor: "wrong" } }) + block({ id, result: { events: [], cursor: "right" } }), { headers: { "content-type": "text/event-stream" } });
+    return new Response(block({ id: null, error: { code: -32024, message: "not about us" } }) + block({ id: id + 50, result: { events: [], cursor: "wrong" } }) + block({ id, result: { events: [], cursor: "right" } }), { headers: { "content-type": "text/event-stream" } });
   };
   assert.equal((await poll()).cursor, "right");
 });
@@ -211,11 +255,25 @@ test("only what an event's place depends on counts as a change", () => {
     const now = routes(config(changed)).get("a")!;
     assert.notEqual(now.destination, base.destination, JSON.stringify(changed)); assert.equal(now.source, base.source);
   }
-  for (const changed of [{ url: "https://y.test/mcp" }, { tokenEnv: "OTHER_TOKEN" }, { tokenCommand: ["print-token", "s3cret"] }]) {
+  for (const changed of [{ url: "https://y.test/mcp" }, { tokenEnv: "OTHER_TOKEN" }, { tokenCommand: ["print-token", "s3cret"] }, { tokenCommand: ["print-token"], tokenCommandEnv: ["A"] }]) {
     const now = routes(config({}, changed)).get("a")!;
     assert.notEqual(now.source, base.source, JSON.stringify(changed)); assert.equal(now.destination, base.destination);
     assert.doesNotMatch(JSON.stringify(now), /s3cret/);
   }
+});
+
+test("another webhook secret is another destination", () => {
+  const to = (secretEnv: string) => routes(parseConfig({ servers: { s: { url: "https://x.test/mcp" } }, targets: { w: { type: "webhook", url: "https://y.test", secretEnv } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "w" }] })).get("a")!;
+  assert.notEqual(to("A").destination, to("B").destination);
+});
+
+test("a very long backlog can be set aside and queued again", (t) => {
+  const file = join(tempDir(t), "state.json");
+  const e = { subscription: "s", ...to(), kind: "event", event: ev("e"), queuedAt: "", attempts: 0, starts: 0, notBefore: 0 };
+  writeFileSync(file, JSON.stringify({ version: 2, subscriptions: {}, queue: Array.from({ length: 200_000 }, (_, i) => ({ ...e, key: String(i) })), dead: [], sessions: {}, runs: {} }));
+  const state = new State(file); assert.equal(state.reconcile(new Map()), 200_000);
+  assert.equal(state.retryDead(new Map([["s", to()]])).queued, 200_000);
+  assert.equal(state.fail(state.snapshot().queue.map((q) => q.key), "x", () => null).length, 200_000);
 });
 
 test("after a failed save the state refuses to go on, and an old file is not loaded", (t) => {

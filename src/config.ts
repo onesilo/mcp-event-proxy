@@ -10,6 +10,8 @@ export interface ServerConfig {
   tokenEnv?: string;
   /** Program that prints the bearer token, e.g. a password manager's CLI. */
   tokenCommand?: string[];
+  /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
+  tokenCommandEnv?: string[];
 }
 
 export interface SubscriptionConfig {
@@ -71,7 +73,9 @@ export interface Config {
 /** The environment for the programs we start, without the credentials we use ourselves. */
 export function targetEnv(config: Config, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean = { ...env };
-  for (const s of Object.values(config.servers)) if (s.tokenEnv) delete clean[s.tokenEnv];
+  for (const s of Object.values(config.servers)) {
+    for (const name of [s.tokenEnv, ...(s.tokenCommandEnv ?? [])]) if (name) delete clean[name];
+  }
   for (const t of Object.values(config.targets)) if (t.type === "webhook" && t.secretEnv) delete clean[t.secretEnv];
   return clean;
 }
@@ -88,12 +92,12 @@ export function routes(config: Config): Map<string, Route> {
   return new Map(config.subscriptions.map((s) => {
     const t = config.targets[s.target]!;
     const from = config.servers[s.server]!;
-    const destination = t.type === "webhook" ? [t.type, t.url]
+    const destination = t.type === "webhook" ? [t.type, t.url, t.secretEnv ?? null]
       : t.type === "command" ? [t.type, t.cwd, t.command]
         : [t.type, t.cwd, t.command, t.mcpConfig ?? null];
     return [s.id, {
       target: s.target,
-      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, s.event, s.arguments]),
+      source: identity([from.url, from.tokenEnv ?? null, from.tokenCommand ?? null, from.tokenCommandEnv ?? null, s.event, s.arguments]),
       destination: identity(destination),
     }];
   }));
@@ -123,13 +127,15 @@ export function parseConfig(raw: unknown): Config {
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     const s = obj(value, at);
-    known(s, ["url", "tokenEnv", "tokenCommand"], at);
+    known(s, ["url", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
     if (s.tokenEnv !== undefined && s.tokenCommand !== undefined) fail(`${at}: use tokenEnv or tokenCommand, not both`);
+    if (s.tokenCommandEnv !== undefined && s.tokenCommand === undefined) fail(`${at}.tokenCommandEnv needs tokenCommand`);
     servers[name] = {
       url,
       tokenEnv: optional(s.tokenEnv, (v) => str(v, `${at}.tokenEnv`)),
       tokenCommand: optional(s.tokenCommand, (v) => argv(v, `${at}.tokenCommand`)),
+      tokenCommandEnv: optional(s.tokenCommandEnv, (v) => list(v, `${at}.tokenCommandEnv`)),
     };
   }
 

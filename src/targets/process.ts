@@ -1,11 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { uptime } from "node:os";
 
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 
 /** How long a stopped program may take before it is killed. Tests shorten it. */
-export const limits = { termMs: 10_000, killMs: 5_000 };
+export const limits = { termMs: 10_000, killMs: 5_000, drainMs: 2_000 };
 
 export interface ProcessResult { code: number | null; stdout: string; stderr: string }
 
@@ -24,7 +23,8 @@ const GATE = 'read -r go && [ "$go" = go ] && exec "$@"';
  * Run a program. Input goes to stdin, never into arguments.
  *
  * It gets its own process group. The run is over only when that whole group is
- * gone, so nothing it started in the background outlives it.
+ * gone, so nothing it started in the background outlives it. A program that
+ * moves itself to another group on purpose cannot be followed.
  */
 export async function runProcess(command: string, args: string[], opts: {
   cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv;
@@ -61,13 +61,21 @@ export async function runProcess(command: string, args: string[], opts: {
     if (opts.pidFile) rmSync(opts.pidFile, { force: true });
     if (result === "aborted" || opts.signal.aborted) throw abortReason(opts.signal);
     if ("error" in result) throw result.error;
-    await closed;
+    // What is left in the pipes arrives at once. If they stay open, a program
+    // that left the group holds them, and it could hold them forever.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([closed, new Promise((r) => { timer = setTimeout(r, limits.drainMs); })]);
+    clearTimeout(timer);
     return { code: result.code, ...out };
   } catch (err) {
     if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid);
     throw err;
   } finally {
     opts.signal.removeEventListener("abort", stop);
+    // However the run ended, an open pipe must not keep the proxy itself alive.
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
   }
 }
 
@@ -92,17 +100,40 @@ async function stopGroup(pid: number): Promise<void> {
   if (groupAlive(pid)) throw new StillRunningError(`process group ${pid} could not be stopped`);
 }
 
-/** Start time as the system reports it, or "" when no such process exists. */
+/**
+ * When a process started, or "" when no such process exists. The same process
+ * must always give the same text, whatever happens to the clock or the locale.
+ */
 function startedAt(pid: number): string {
-  try { return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+  if (process.platform === "linux") {
+    // Clock ticks since boot. `ps` would convert them with the current clock.
+    try { return readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\)/s, "").trim().split(" ")[19] ?? ""; }
+    catch (err) {
+      if (["ENOENT", "ESRCH"].includes((err as NodeJS.ErrnoException).code ?? "")) return "";
+      throw err;
+    }
+  }
+  try {
+    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
+    }).trim();
+  }
   catch (err) {
     if ((err as { status?: number }).status === 1) return "";
     throw err;
   }
 }
 
+/** Which start of the computer this is, or "" when it cannot be told. */
+function bootId(): string {
+  try {
+    return (process.platform === "linux" ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8")
+      : execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })).trim();
+  } catch { return ""; }
+}
+
 function recordProcess(file: string, pid: number): void {
-  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), savedAt: Date.now() }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), boot: bootId() }), { mode: 0o600 });
 }
 
 /**
@@ -113,12 +144,14 @@ export async function stopLeftover(file: string): Promise<boolean> {
   let text: string;
   try { text = readFileSync(file, "utf8"); }
   catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; }
-  let saved: { pid?: unknown; startedAt?: unknown; savedAt?: unknown } = {};
+  let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown } = {};
   // An unreadable note was cut off while being written, before the program started.
   try { saved = JSON.parse(text); } catch { /* handled as no process */ }
   const { pid } = saved;
   let found = false;
-  const beforeBoot = typeof saved.savedAt === "number" && saved.savedAt < Date.now() - uptime() * 1000 - 5000;
+  // No process outlives a restart of the computer. When in doubt, look for it.
+  const boot = bootId();
+  const beforeBoot = boot !== "" && typeof saved.boot === "string" && saved.boot !== "" && saved.boot !== boot;
   if (typeof pid === "number" && Number.isInteger(pid) && pid > 1 && !beforeBoot && groupAlive(pid)) {
     let now = startedAt(pid);
     // The leader is gone but its group is not. That may be what is left of our
