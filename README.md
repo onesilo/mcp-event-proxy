@@ -12,7 +12,7 @@ An agent that only sees events while its window is open misses the rest. This pr
 
 - **Nothing is dropped quietly.** The position in the event stream and the events themselves are saved in one atomic write. After a crash or a restart it goes on from there. If the server says it skipped some, your agent is told to catch up.
 - **An event is done when the agent's run finishes**, not when it was handed over. A failed run is tried again with growing waits, then set aside where `status` shows it.
-- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open. A run is over when every program it started has ended; anything left is stopped.
+- **One run at a time per target**, in its own conversation, so it does not collide with a session you have open. A run is over when every program in its process group has ended; anything left is stopped. A program that detaches itself on purpose is not followed.
 - **An hourly limit** stops two agents from waking each other forever.
 
 An event can be handled twice, for example if the computer stops in the middle of a run. The agent is told when an earlier run already began on it.
@@ -94,7 +94,7 @@ Events can carry text written by strangers, and your agent acts with your permis
 - For Claude Code, `allowedTools` is the limit. Built-in tools that are not listed are not available, other calls are refused, and your settings files are not loaded, because they could allow more. Listing `Bash(git *)` makes Bash available, and Claude Code also lets it run commands that only read.
 - Three settings loosen this: `permissionMode` `acceptEdits` or `auto`, and `inheritSettings`. `bypassPermissions` is not accepted.
 - Event data goes to stdin, never into a command line. A one-line fixed shell script holds each program until the proxy has noted its process; it never interprets your command or the events.
-- Tokens come from a sign-in, an environment variable or a command, not from the config file. Those variables are not passed on to the agent.
+- Tokens come from a sign-in, an environment variable or a command, not from the config file. Those variables are not passed on to the agent. If a `tokenCommand` reads a credential from the environment, name the variable in `tokenCommandEnv`, so the agent does not get that either.
 - A sign-in is kept in the state directory, in a file only you can read. It is not encrypted, so any program that runs as you can read it, including an agent that may read files or run commands. The state file holds event data and is readable only by you.
 
 ## Not there yet

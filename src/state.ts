@@ -132,7 +132,7 @@ export class State {
         e.notBefore = at;
         return true;
       });
-      d.dead.push(...dead);
+      for (const e of dead) d.dead.push(e);
     });
     return dead;
   }
@@ -196,7 +196,8 @@ export class State {
 }
 
 function setAside(d: Data, match: (e: QueuedEvent) => boolean, reason: string): void {
-  d.dead.push(...d.queue.filter(match).map((e) => ({ ...e, lastError: reason })));
+  // One by one: a call cannot take a very long list of arguments.
+  for (const e of d.queue) if (match(e)) d.dead.push({ ...e, lastError: reason });
   d.queue = d.queue.filter((e) => !match(e));
 }
 
