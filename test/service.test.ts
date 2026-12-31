@@ -331,7 +331,7 @@ test("a first install with a token command waits for a foreground run that has s
   mkdirSync(state, { mode: 0o700 });
   const release = acquireLock(state);
   try {
-    assert.throws(() => installService(file, e), /Stop it, then install/);
+    assert.throws(() => installService(file, e), /Stop it, then run service install again/);
     assert.equal(existsSync(paths(home).plist), false);
     assert.equal(existsSync(join(state, "service-pins.json")), false);
   } finally { release(); }
@@ -339,15 +339,22 @@ test("a first install with a token command waits for a foreground run that has s
   acquireLock(state)(); // free again for the service itself
 });
 
-test("a new token command can be added while the installed service holds the state", (t) => {
+test("adding a token command waits for the lock that only a stopped service gives back", (t) => {
   const f = fixture(t); if (!f) return; const { e, file, state, config, writeConfig } = f;
   installService(file, e);
-  const release = acquireLock(state);
-  try {
-    (config.servers as Record<string, object>).s2 = { url: "https://two.test/mcp", tokenCommand: ["agent"] };
-    config.subscriptions.push({ id: "second", server: "s2", event: "custom", target: "a" }); writeConfig();
-    assert.equal(installService(file, e).changed, true);
-  } finally { release(); }
+  (config.servers as Record<string, object>).s2 = { url: "https://two.test/mcp", tokenCommand: ["agent"] };
+  config.subscriptions.push({ id: "second", server: "s2", event: "custom", target: "a" }); writeConfig();
+  const approved = () => readFileSync(join(state, "service-pins.json"), "utf8").includes("s2");
+  // The service is loaded but waits to restart, and a foreground run holds the lock.
+  let release = acquireLock(state);
+  try { assert.throws(() => installService(file, e), /Stop it, then run service install again/); assert.equal(approved(), false); } finally { release(); }
+  assert.equal(installService(file, e).changed, true); assert.equal(approved(), true);
+
+  // The service holds it, and lets go when it is stopped.
+  (config.servers as Record<string, object>).s3 = { url: "https://three.test/mcp", tokenCommand: ["agent"] }; writeConfig();
+  release = acquireLock(state); const launchctl = e.launchctl;
+  e.launchctl = (args) => { if (args[0] === "bootout") release(); return launchctl(args); };
+  assert.equal(installService(file, e).changed, true);
 });
 
 test("a first install over state of other subscriptions needs no adoption", (t) => {

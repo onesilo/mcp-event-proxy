@@ -513,26 +513,18 @@ function rememberPins(manifest: Manifest, e: ServiceEnvironment): void {
   writePrivate(approvedPinsFile(manifest.stateDir), JSON.stringify({ version: 1, pins: [...manifest.pins, ...removed] }) + "\n", e.uid);
 }
 
-/**
- * Refuses a token command no install has approved when its server already has
- * saved events: a foreground run may have used another program, folder or
- * account. Such a run may also be about to save its first ones, so this holds
- * the state lock until the caller has recorded its approval.
- */
-function claimState(config: Config, pins: Pin[], prior: Pin[], loaded: boolean, e: ServiceEnvironment): () => void {
-  const fresh = new Set(pins.filter((pin) => pin.kind === "token" && !prior.some((p) => samePin(p, pin))).map((pin) => pin.name));
-  if (!fresh.size) return () => { /* nothing to hold */ };
-  const release = tryLock(config.stateDir, "lock.db");
-  // A loaded service holds it itself, and then no foreground run can.
-  if (!release && !loaded) throw new Error("The proxy is running for this state directory. Stop it, then install the service.");
-  try {
-    const file = join(config.stateDir, "state.json");
-    const saved = optionalStat(file) ? JSON.parse(readPrivate(file, e.uid)) as { subscriptions?: object } : {};
-    if (config.subscriptions.some((s) => fresh.has(s.server) && Object.hasOwn(saved.subscriptions ?? {}, s.id))) {
-      throw new Error("This state directory already has events read with a token command that no install has checked. If the command gives the same account from this folder, use service install --adopt.");
-    }
-  } catch (err) { release?.(); throw err; }
-  return release ?? (() => { /* the service holds it */ });
+/** Token commands that no install has approved yet. */
+const unapprovedTokens = (pins: Pin[], prior: Pin[]): Set<string> =>
+  new Set(pins.filter((pin) => pin.kind === "token" && !prior.some((p) => samePin(p, pin))).map((pin) => pin.name));
+
+/** Such a command must not take over saved events: a foreground run may have read them with another program, folder or account. */
+function refuseSavedEvents(config: Config, servers: Set<string>, e: ServiceEnvironment): void {
+  const file = join(config.stateDir, "state.json");
+  if (!optionalStat(file)) return;
+  const saved = JSON.parse(readPrivate(file, e.uid)) as { subscriptions?: object };
+  if (config.subscriptions.some((s) => servers.has(s.server) && Object.hasOwn(saved.subscriptions ?? {}, s.id))) {
+    throw new Error("This state directory already has events read with a token command that no install has checked. If the command gives the same account from this folder, use service install --adopt.");
+  }
 }
 
 export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
@@ -572,9 +564,15 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
   })) {
     throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");
   }
-  const release = adopt ? undefined : claimState(config, manifest.pins, priorPins, job.ok, e);
+  const unapproved = adopt ? new Set<string>() : unapprovedTokens(manifest.pins, priorPins);
+  if (unapproved.size) refuseSavedEvents(config, unapproved, e); // before stopping a service that works
+  if (active) bootout(e, active);
+  // A foreground run may still be about to save its first events. With the old
+  // service gone, only such a run can hold the lock. Keep it until the approval is saved.
+  const release = unapproved.size ? tryLock(config.stateDir, "lock.db") : undefined;
+  if (unapproved.size && !release) throw new Error("The proxy is running for this state directory. Stop it, then run service install again.");
   try {
-    if (active) bootout(e, active);
+    if (unapproved.size) refuseSavedEvents(config, unapproved, e);
     rememberPins(manifest, e);
   } finally { release?.(); }
   if (optionalStat(file)) readManifestFile(e, file);
