@@ -514,15 +514,25 @@ function rememberPins(manifest: Manifest, e: ServiceEnvironment): void {
 }
 
 /**
- * Token commands no install has approved, whose server already has saved
- * events: a foreground run may have used another program, folder or account.
+ * Refuses a token command no install has approved when its server already has
+ * saved events: a foreground run may have used another program, folder or
+ * account. Such a run may also be about to save its first ones, so this holds
+ * the state lock until the caller has recorded its approval.
  */
-function unverifiedTokens(config: Config, pins: Pin[], prior: Pin[], e: ServiceEnvironment): boolean {
+function claimState(config: Config, pins: Pin[], prior: Pin[], loaded: boolean, e: ServiceEnvironment): () => void {
   const fresh = new Set(pins.filter((pin) => pin.kind === "token" && !prior.some((p) => samePin(p, pin))).map((pin) => pin.name));
-  const file = join(config.stateDir, "state.json");
-  if (!fresh.size || !optionalStat(file)) return false;
-  const saved = JSON.parse(readPrivate(file, e.uid)) as { subscriptions?: object };
-  return config.subscriptions.some((s) => fresh.has(s.server) && Object.hasOwn(saved.subscriptions ?? {}, s.id));
+  if (!fresh.size) return () => { /* nothing to hold */ };
+  const release = tryLock(config.stateDir, "lock.db");
+  // A loaded service holds it itself, and then no foreground run can.
+  if (!release && !loaded) throw new Error("The proxy is running for this state directory. Stop it, then install the service.");
+  try {
+    const file = join(config.stateDir, "state.json");
+    const saved = optionalStat(file) ? JSON.parse(readPrivate(file, e.uid)) as { subscriptions?: object } : {};
+    if (config.subscriptions.some((s) => fresh.has(s.server) && Object.hasOwn(saved.subscriptions ?? {}, s.id))) {
+      throw new Error("This state directory already has events read with a token command that no install has checked. If the command gives the same account from this folder, use service install --adopt.");
+    }
+  } catch (err) { release?.(); throw err; }
+  return release ?? (() => { /* the service holds it */ });
 }
 
 export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
@@ -562,11 +572,11 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
   })) {
     throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");
   }
-  if (!adopt && unverifiedTokens(config, manifest.pins, priorPins, e)) {
-    throw new Error("This state directory already has events read with a token command that no install has checked. If the command gives the same account from this folder, use service install --adopt.");
-  }
-  if (active) bootout(e, active);
-  rememberPins(manifest, e);
+  const release = adopt ? undefined : claimState(config, manifest.pins, priorPins, job.ok, e);
+  try {
+    if (active) bootout(e, active);
+    rememberPins(manifest, e);
+  } finally { release?.(); }
   if (optionalStat(file)) readManifestFile(e, file);
   else writePrivate(file, data, e.uid);
   // Publish the plist only after its referenced immutable manifest is durable.

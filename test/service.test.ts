@@ -326,6 +326,30 @@ test("a first install does not take over events a foreground token command read"
   assert.equal(installService(file, e).changed, false);
 });
 
+test("a first install with a token command waits for a foreground run that has saved nothing yet", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, state, home } = f;
+  mkdirSync(state, { mode: 0o700 });
+  const release = acquireLock(state);
+  try {
+    assert.throws(() => installService(file, e), /Stop it, then install/);
+    assert.equal(existsSync(paths(home).plist), false);
+    assert.equal(existsSync(join(state, "service-pins.json")), false);
+  } finally { release(); }
+  assert.equal(installService(file, e).changed, true);
+  acquireLock(state)(); // free again for the service itself
+});
+
+test("a new token command can be added while the installed service holds the state", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, state, config, writeConfig } = f;
+  installService(file, e);
+  const release = acquireLock(state);
+  try {
+    (config.servers as Record<string, object>).s2 = { url: "https://two.test/mcp", tokenCommand: ["agent"] };
+    config.subscriptions.push({ id: "second", server: "s2", event: "custom", target: "a" }); writeConfig();
+    assert.equal(installService(file, e).changed, true);
+  } finally { release(); }
+});
+
 test("a first install over state of other subscriptions needs no adoption", (t) => {
   const f = fixture(t); if (!f) return; const { e, file, state } = f;
   mkdirSync(state, { mode: 0o700 });
