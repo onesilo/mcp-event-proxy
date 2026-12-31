@@ -61,7 +61,9 @@ export async function runProcess(command: string, args: string[], opts: {
     const result = await Promise.race([exited, aborted]);
     await stopGroup(pid, termGrace(opts.authGrace));
     gone = true;
-    if (opts.pidFile) rmSync(opts.pidFile, { force: true });
+    // The program is over, so a note that stays must not turn its result into a
+    // failure and run it again. The next start clears it.
+    if (opts.pidFile) try { rmSync(opts.pidFile, { force: true }); } catch { /* as above */ }
     if (result === "aborted" || opts.signal.aborted) throw abortReason(opts.signal);
     if ("error" in result) throw result.error;
     // What is left in the pipes arrives at once. If they stay open, a program

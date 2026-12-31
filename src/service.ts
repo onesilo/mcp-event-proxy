@@ -5,7 +5,7 @@ import {
   openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { Config } from "./config.ts";
 import { removeFile, syncDir } from "./files.ts";
 import { acquireLock, tryLock } from "./lock.ts";
@@ -242,7 +242,7 @@ function loadPrivateConfig(file: string, e: ServiceEnvironment): Config {
 
 export function createManifest(configFile: string, e: ServiceEnvironment): Manifest {
   checkPlatform(e);
-  const configPath = realpathSync(resolve(e.cwd, configFile));
+  const configPath = realpathSync.native(absoluteEntry(e.cwd, configFile));
   const stamp = configStamp(configPath, e);
   const config = loadPrivateConfig(configPath, e);
   if (configStamp(configPath, e) !== stamp) throw new Error("Configuration changed while installing. Try again.");

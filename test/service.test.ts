@@ -62,6 +62,15 @@ function fixture(t: TestContext) {
   return { home, tool, e, file, config, writeConfig, calls, state };
 }
 
+test("install reads the config file that a foreground run opens, through a link and ..", (t) => {
+  const f = fixture(t); if (!f) return;
+  const base = join(f.home, "base"); mkdirSync(join(base, "child"), { recursive: true, mode: 0o700 });
+  symlinkSync(join(base, "child"), join(f.home, "link"));
+  writeFileSync(join(base, "config.json"), readFileSync(f.file), { mode: 0o600 });
+  writeFileSync(join(f.home, "config.json"), readFileSync(f.file), { mode: 0o600 });
+  assert.equal(createManifest("link/../config.json", f.e).configPath, realpathSync(join(base, "config.json")));
+});
+
 test("service install/status/uninstall are idempotent, per-user and preserve event state", async (t) => {
   const f = fixture(t);
   if (!f) return;

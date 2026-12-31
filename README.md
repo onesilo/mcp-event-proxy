@@ -120,6 +120,8 @@ and service uses the same configured route identity.
 
 ## Signing in
 
+Server names, like target names, must differ by more than upper and lower case.
+
 With `"auth": "oauth"`, run `login` once per server. The proxy finds the server's sign-in page, opens it, and from then on renews the sign-in itself. It sends codes and tokens only to the server's own origin. If the server signs people in somewhere else, `login` names that origin, and you can allow it with `"authOrigins": ["https://login.example.com"]`.
 
 The proxy cannot tell which account you used, so every `login` starts afresh: waiting events are set aside, the old conversation is not continued, and events from between the two sign-ins are not fetched. If it was the same account, `retry --adopt` queues those events again. The agent a `claude` or `command` target starts can use every sign-in in the config, so a new one for any of these servers sets the target's waiting events aside, and Claude begins a new conversation. A running proxy stops within seconds when a sign-in changes and needs a new start.

@@ -9,7 +9,7 @@ import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { limits, processTable, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
+import { limits, processTable, runProcess, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
 import { readToken, tokenLimits } from "../src/token.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
@@ -564,6 +564,28 @@ test("names that mean something on every object are refused", () => {
   for (const bad of ["__proto__", "constructor"]) for (const names of [[bad, "t", "a"], ["s", bad, "a"], ["s", "t", bad]]) {
     assert.throws(() => parseConfig(raw(names)), (e: Error) => e instanceof ConfigError && /cannot be used as a name/.test(e.message));
   }
+});
+
+test("names that a disk ignoring case would store in one file are refused", () => {
+  const raw = (servers: string[], targets: string[]) => ({
+    servers: Object.fromEntries(servers.map((n) => [n, { url: "https://x.test/mcp" }])),
+    targets: Object.fromEntries(targets.map((n) => [n, { type: "command", command: ["true"] }])),
+    subscriptions: [{ id: "a", server: servers[0], event: "n", target: targets[0] }],
+  });
+  parseConfig(raw(["work", "home"], ["build", "Test"]));
+  for (const names of [raw(["Work", "work"], ["build"]), raw(["work"], ["Build", "build"])]) {
+    assert.throws(() => parseConfig(names), (e: Error) => e instanceof ConfigError && /differ only by upper and lower case/.test(e.message));
+  }
+});
+
+test("a run note that cannot be removed does not turn a finished program into a failure", { skip: process.getuid?.() === 0 }, async (t) => {
+  const dir = tempDir(t), runs = join(dir, "runs"), pidFile = join(runs, "c.pid"); mkdirSync(runs, { mode: 0o700 });
+  const bin = script(dir, "c", `process.stdin.resume();require("fs").chmodSync(${JSON.stringify(runs)},0o500);process.stdout.write("done");process.exitCode=0;process.stdin.destroy()`);
+  try {
+    const result = await runProcess(bin, [], { cwd: dir, input: "", signal, pidFile });
+    assert.deepEqual([result.code, result.stdout], [0, "done"]);
+    assert.ok(existsSync(pidFile));
+  } finally { chmodSync(runs, 0o700); }
 });
 
 test("a prompt file that cannot be removed does not hide that the run is still going", async (t) => {

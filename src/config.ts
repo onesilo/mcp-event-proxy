@@ -136,6 +136,7 @@ export function parseConfig(raw: unknown): Config {
   known(root, ["$schema", "stateDir", "servers", "targets", "subscriptions"], "config");
 
   const servers: Config["servers"] = {};
+  distinctNames(Object.keys(obj(root.servers, "servers")), "servers");
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
     plainName(name, at);
@@ -160,6 +161,7 @@ export function parseConfig(raw: unknown): Config {
   }
 
   const targets: Config["targets"] = {};
+  distinctNames(Object.keys(obj(root.targets, "targets")), "targets");
   for (const [name, value] of Object.entries(obj(root.targets, "targets"))) {
     plainName(name, `targets.${name}`);
     targets[name] = target(value, `targets.${name}`);
@@ -244,6 +246,16 @@ function instructions(v: unknown, at: string): string {
 
 /** Names are keys of plain objects, where "__proto__" and "constructor" already mean something. */
 function plainName(name: string, at: string): void { if (name in {}) fail(`${at}: "${name}" cannot be used as a name`); }
+
+/** Sign-ins and run notes are files named after servers and targets, and a Mac's disk usually ignores case. */
+function distinctNames(names: string[], at: string): void {
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) fail(`${at}: "${other}" and "${name}" differ only by upper and lower case. Rename one`);
+    seen.set(name.toLowerCase(), name);
+  }
+}
 
 function fail(message: string): never { throw new ConfigError(message); }
 function optional<T>(v: unknown, parse: (v: unknown) => T): T | undefined { return v === undefined ? undefined : parse(v); }
