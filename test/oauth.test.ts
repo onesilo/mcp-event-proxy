@@ -473,6 +473,14 @@ test("a sign-in that changes while headers asks the server is not handed out", a
   await edit(dir, { accessToken: "access-1" }); change = { signIn: "other" }; await assert.rejects(oauth.checkedToken(), SignInChangedError);
 });
 
+test("a rejected token is renewed for headers even when the answer's body cannot be discarded", async (t) => {
+  const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir); await oauth.login(browser(s));
+  const rejected = await oauth.token(); const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = async (input, init) => String(input).endsWith("/mcp")
+    ? new Response(new ReadableStream({ cancel() { throw new Error("reset"); } }), { status: 401 }) : real(input, init);
+  assert.notEqual(await oauth.checkedToken(), rejected); assert.equal(s.refreshes, 1);
+});
+
 test("stopping ends the wait for a sign-in, but not a refresh that was sent", async (t) => {
   const s = await authServer(t); const dir = tempDir(t); const oauth = new OAuth("s", `${s.origin}/mcp`, dir);
   await oauth.login(browser(s)); await edit(dir, { refreshAt: 1 });

@@ -266,7 +266,8 @@ interface Found {
 async function ask(url: string, ms: number, token?: string, signal?: AbortSignal): Promise<Response> {
   const timeout = AbortSignal.timeout(ms);
   const response = await send(url, { id: 1, method: "server/discover", token, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  await response.body?.cancel();
+  // The answer is already known. Failing to discard its body must not hide it.
+  void response.body?.cancel().catch(() => {});
   return response;
 }
 
