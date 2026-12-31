@@ -25,7 +25,7 @@ export function removeFile(file: string): void {
 }
 
 /** A rename or removal is a change to the directory, which must reach the disk too. */
-function syncDir(dir: string): void {
+export function syncDir(dir: string): void {
   const fd = openSync(dir, "r");
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }

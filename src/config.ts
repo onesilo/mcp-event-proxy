@@ -16,6 +16,8 @@ export interface ServerConfig {
   authOrigins?: string[];
   /** Environment variables that `tokenCommand` reads its own credentials from. The agent does not get them. */
   tokenCommandEnv?: string[];
+  /** Not a setting: where the background service runs `tokenCommand`, the folder it was installed from. */
+  tokenCommandCwd?: string;
 }
 
 export interface SubscriptionConfig {
@@ -134,8 +136,10 @@ export function parseConfig(raw: unknown): Config {
   known(root, ["$schema", "stateDir", "servers", "targets", "subscriptions"], "config");
 
   const servers: Config["servers"] = {};
+  distinctNames(Object.keys(obj(root.servers, "servers")), "servers");
   for (const [name, value] of Object.entries(obj(root.servers, "servers"))) {
     const at = `servers.${name}`;
+    plainName(name, at);
     const s = obj(value, at);
     known(s, ["url", "auth", "authOrigins", "tokenEnv", "tokenCommand", "tokenCommandEnv"], at);
     const url = httpUrl(s.url, `${at}.url`);
@@ -157,7 +161,11 @@ export function parseConfig(raw: unknown): Config {
   }
 
   const targets: Config["targets"] = {};
-  for (const [name, value] of Object.entries(obj(root.targets, "targets"))) targets[name] = target(value, `targets.${name}`);
+  distinctNames(Object.keys(obj(root.targets, "targets")), "targets");
+  for (const [name, value] of Object.entries(obj(root.targets, "targets"))) {
+    plainName(name, `targets.${name}`);
+    targets[name] = target(value, `targets.${name}`);
+  }
 
   if (!Array.isArray(root.subscriptions) || root.subscriptions.length === 0) fail("subscriptions must be a list with at least one entry");
   const ids = new Set<string>();
@@ -166,6 +174,7 @@ export function parseConfig(raw: unknown): Config {
     const s = obj(value, at);
     known(s, ["id", "server", "event", "arguments", "target", "maxAgeMinutes"], at);
     const id = str(s.id, `${at}.id`);
+    plainName(id, `${at}.id`);
     if (ids.has(id)) fail(`${at}.id "${id}" is used twice`);
     ids.add(id);
     const server = str(s.server, `${at}.server`);
@@ -228,11 +237,24 @@ function target(value: unknown, at: string): TargetConfig {
   }
 }
 
-/** They are one argument of a command, and Linux allows 128 KiB for one. */
+/** Keep instructions bounded even though they are sent through a private file. */
 function instructions(v: unknown, at: string): string {
   const s = str(v, at);
   if (Buffer.byteLength(s) > 100_000) fail(`${at} is longer than 100 kB; put the details in a file in the target's folder and tell the agent to read it`);
   return s;
+}
+
+/** Names are keys of plain objects, where "__proto__" and "constructor" already mean something. */
+function plainName(name: string, at: string): void { if (name in {}) fail(`${at}: "${name}" cannot be used as a name`); }
+
+/** Sign-ins and run notes are files named after servers and targets, and a Mac's disk usually ignores case. */
+function distinctNames(names: string[], at: string): void {
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) fail(`${at}: "${other}" and "${name}" differ only by upper and lower case. Rename one`);
+    seen.set(name.toLowerCase(), name);
+  }
 }
 
 function fail(message: string): never { throw new ConfigError(message); }
@@ -271,7 +293,7 @@ function argv(v: unknown, at: string): string[] {
   if (!parts.length) fail(`${at} must name a program`);
   return [program(parts[0], `${at}[0]`), ...parts.slice(1)];
 }
-function program(v: unknown, at: string): string { const s = str(v, at); return s.startsWith("~/") ? path(s, at) : s; }
+function program(v: unknown, at: string): string { const s = str(v, at); return s.startsWith("~/") ? homedir() + "/" + s.slice(2) : s; }
 function path(v: unknown, at: string): string {
   const s = str(v, at);
   const full = s === "~" ? homedir() : s.startsWith("~/") ? join(homedir(), s.slice(2)) : s;

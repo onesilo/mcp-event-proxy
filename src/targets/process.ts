@@ -1,11 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { readPrivate } from "../files.ts";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { checkPrivateDir, readPrivate } from "../files.ts";
 
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 
 /** How long a stopped program may take before it is killed. Tests shorten it. */
-export const limits = { termMs: 10_000, killMs: 5_000, drainMs: 2_000 };
+export const limits = { termMs: 10_000, authTermMs: 35_000, killMs: 5_000, drainMs: 2_000 };
+const termGrace = (authGrace?: boolean) => authGrace ? Math.max(limits.termMs, limits.authTermMs) : limits.termMs;
 
 export interface ProcessResult { code: number | null; stdout: string; stderr: string }
 
@@ -28,7 +30,7 @@ const GATE = 'read -r go && [ "$go" = go ] && exec "$@"';
  * moves itself to another group on purpose cannot be followed.
  */
 export async function runProcess(command: string, args: string[], opts: {
-  cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv;
+  cwd: string; input: string; signal: AbortSignal; pidFile?: string; env?: NodeJS.ProcessEnv; authGrace?: boolean;
 }): Promise<ProcessResult> {
   if (opts.signal.aborted) throw abortReason(opts.signal);
   const child = spawn("/bin/sh", ["-c", GATE, "gate", command, ...args], { cwd: opts.cwd, env: opts.env ?? process.env, stdio: "pipe", detached: true });
@@ -54,12 +56,14 @@ export async function runProcess(command: string, args: string[], opts: {
   // Once the group is gone its number can be given to others: never signal it again.
   let gone = false;
   try {
-    if (opts.pidFile) recordProcess(opts.pidFile, pid);
+    if (opts.pidFile) recordProcess(opts.pidFile, pid, opts.authGrace);
     child.stdin.end(`go\n${opts.input}`);
     const result = await Promise.race([exited, aborted]);
-    await stopGroup(pid);
+    await stopGroup(pid, termGrace(opts.authGrace));
     gone = true;
-    if (opts.pidFile) rmSync(opts.pidFile, { force: true });
+    // The program is over, so a note that stays must not turn its result into a
+    // failure and run it again. The next start clears it.
+    if (opts.pidFile) try { rmSync(opts.pidFile, { force: true }); } catch { /* as above */ }
     if (result === "aborted" || opts.signal.aborted) throw abortReason(opts.signal);
     if ("error" in result) throw result.error;
     // What is left in the pipes arrives at once. If they stay open, a program
@@ -69,7 +73,7 @@ export async function runProcess(command: string, args: string[], opts: {
     clearTimeout(timer);
     return { code: result.code, ...out };
   } catch (err) {
-    if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid);
+    if (!gone && !(err instanceof StillRunningError)) await stopGroup(pid, termGrace(opts.authGrace));
     throw err;
   } finally {
     opts.signal.removeEventListener("abort", stop);
@@ -77,6 +81,8 @@ export async function runProcess(command: string, args: string[], opts: {
     child.stdin.destroy();
     child.stdout.destroy();
     child.stderr.destroy();
+    // Nor may a program that could not be stopped. Its note stays for the next start.
+    child.unref();
   }
 }
 
@@ -104,7 +110,7 @@ function stat(pid: number | string): string[] {
 export const processTable = {
   read(): [group: number, state: string][] {
     if (process.platform !== "linux") {
-      return execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 })
+      return execFileSync("/bin/ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 })
         .trim().split("\n").map((line) => { const [group, state] = line.trim().split(/\s+/); return [Number(group), state ?? ""]; });
     }
     return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).map((name) => { const [state, , group] = stat(name); return [Number(group), state ?? ""]; });
@@ -158,11 +164,11 @@ function signalGroup(pid: number, name: "SIGTERM" | "SIGKILL"): "sent" | "gone" 
 }
 
 /** Stop every process in the group, and return only when none is left running. */
-export async function stopGroup(pid: number): Promise<void> {
+export async function stopGroup(pid: number, termMs = limits.termMs): Promise<void> {
   // Once the group was seen to be gone, return at once: its number may be given
   // to another group, so it must not be looked at or signalled again.
   if (!groupAlive(pid) || signalGroup(pid, "SIGTERM") === "gone") return;
-  for (const end = performance.now() + limits.termMs; ;) {
+  for (const end = performance.now() + termMs; ;) {
     if (await gone(pid, 200)) return;
     // A process may start another while the list is read, so before SIGKILL
     // the list proves nothing and only shortens the wait.
@@ -184,7 +190,7 @@ function startedAt(pid: number): string {
   // Clock ticks since boot. `ps` would convert them with the current clock.
   if (process.platform === "linux") return stat(pid)[19] ?? "";
   try {
-    return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, killSignal: "SIGKILL", env: { PATH: process.env.PATH, LC_ALL: "C", TZ: "UTC" },
     }).trim();
   }
@@ -202,8 +208,8 @@ function bootId(): string {
   } catch { return ""; }
 }
 
-function recordProcess(file: string, pid: number): void {
-  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), boot: bootId() }), { mode: 0o600 });
+function recordProcess(file: string, pid: number, authGrace?: boolean): void {
+  writeFileSync(file, JSON.stringify({ pid, startedAt: startedAt(pid), boot: bootId(), authGrace }), { mode: 0o600 });
 }
 
 /**
@@ -213,7 +219,7 @@ function recordProcess(file: string, pid: number): void {
 export async function stopLeftover(file: string): Promise<boolean> {
   const text = readPrivate(file);
   if (text === undefined) return false;
-  let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown } = {};
+  let saved: { pid?: unknown; startedAt?: unknown; boot?: unknown; authGrace?: unknown } = {};
   // An unreadable note was cut off while being written, before the program started.
   try { saved = JSON.parse(text); } catch { /* handled as no process */ }
   const { pid } = saved;
@@ -228,11 +234,28 @@ export async function stopLeftover(file: string): Promise<boolean> {
     // The leader is gone but its group is not. That may be what is left of our
     // run, or a later group that was given the same number. Wait for it to end,
     // but never stop something we cannot identify.
-    if (now !== "" && now === saved.startedAt) { await stopGroup(pid); found = true; }
+    if (now !== "" && now === saved.startedAt) { await stopGroup(pid, termGrace(saved.authGrace === true)); found = true; }
     else if ((now === "" || !saved.startedAt) && !(await gone(pid, limits.termMs)) && !(await staysEnded(pid))) {
       throw new StillRunningError(`process group ${pid} may be left over from an earlier run; look at it with "ps -g ${pid}", stop it if it is, then delete ${file}`);
     }
   }
   rmSync(file, { force: true });
   return found;
+}
+
+/** Notes and prompts of runs. Nothing else is kept here, so all of it may be cleaned up. */
+export const runsDir = (stateDir: string): string => join(stateDir, "runs");
+
+/** The caller must hold the state lock. Stop every recorded group before
+ * retiring temporary prompt files or starting any new work. */
+export async function stopLeftovers(stateDir: string, stopped?: (name: string) => void): Promise<void> {
+  const dir = runsDir(stateDir);
+  if (!existsSync(dir)) return;
+  checkPrivateDir(dir);
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".pid"))) {
+    if (await stopLeftover(join(dir, file))) stopped?.(decodeURIComponent(file.slice(0, -4)));
+  }
+  // A crash can leave a private prompt before a PID is recorded or after the
+  // note is removed. Once all groups are confirmed stopped, it is safe to remove.
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".pid.prompt"))) rmSync(join(dir, file), { force: true });
 }

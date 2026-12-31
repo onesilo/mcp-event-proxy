@@ -39,7 +39,7 @@ export interface PollResult {
 export interface McpServer {
   url: string;
   /** Called for every request, so a rotated token is picked up. `rejected` is one the server just refused. */
-  token(rejected?: string): Promise<string | undefined>;
+  token(rejected?: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export class McpClient {
@@ -88,23 +88,29 @@ export class McpClient {
   private async call(
     method: string, params: Record<string, unknown>, name?: string, signal?: AbortSignal, renewed?: string,
   ): Promise<Record<string, unknown>> {
-    const token = renewed ?? await this.server.token();
+    const token = renewed ?? await this.server.token(undefined, signal);
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const id = this.nextId++;
     const response = await send(this.server.url, {
       id, method, params, name, token, signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
-    const text = await response.text();
-    if (response.status === 401 && token && renewed === undefined) {
-      // The token may have been ended early. Try once more if there is another.
-      const other = await this.server.token(token);
-      if (other && other !== token) return this.call(method, params, name, signal, other);
+    if (response.status === 401) {
+      // Status is enough: the body could be a stream that never ends.
+      void response.body?.cancel().catch(() => {});
+      if (token && renewed === undefined) {
+        const other = await this.server.token(token, signal);
+        if (other && other !== token) return this.call(method, params, name, signal, other);
+      }
+      throw new McpError("the server refused the token (401)", { unauthorized: true });
     }
-    if (response.status === 401) throw new McpError("the server refused the token (401)", { unauthorized: true });
+    const text = await response.text();
     const message = parseBody(text, response.headers.get("content-type") ?? "", id);
     if (message?.error) {
       const code = Number(message.error.code) || 0;
-      throw new McpError(`${method}: ${message.error.message ?? "error"} (${code})`, { code, final: FINAL_CODES.has(code) });
+      throw new McpError(`${method}: ${message.error.message ?? "error"} (${code})`, {
+        // An error that does not say which request it is about must not end the subscription.
+        code, final: message.id === id && FINAL_CODES.has(code),
+      });
     }
     if (!response.ok || !message?.result) throw new McpError(`${method}: unexpected answer (HTTP ${response.status})`);
     return message.result;

@@ -31,12 +31,13 @@ export function signInOfRun(name: string, env: NodeJS.ProcessEnv = process.env):
 /**
  * Tokens come from a sign-in, the environment or a program, never from the
  * config file. `rejected` is a token the server just refused, `signIn` the
- * OAuth sign-in it must come from.
+ * OAuth sign-in it must come from, `signal` says to stop waiting.
  */
 export async function readToken(
-  name: string, server: ServerConfig, stateDir: string, rejected?: string, signIn?: string | null,
+  name: string, server: ServerConfig, stateDir: string,
+  { rejected, signIn, signal }: { rejected?: string; signIn?: string | null; signal?: AbortSignal } = {},
 ): Promise<string | undefined> {
-  if (server.auth === "oauth") return new OAuth(name, server.url, stateDir, server.authOrigins).token(rejected, signIn);
+  if (server.auth === "oauth") return new OAuth(name, server.url, stateDir, server.authOrigins).token(rejected, signIn, signal);
   if (server.tokenEnv) {
     const value = process.env[server.tokenEnv];
     if (!value) throw new Error(`${name}: ${server.tokenEnv} is not set`);
@@ -44,8 +45,11 @@ export async function readToken(
   }
   if (server.tokenCommand) {
     const [program, ...args] = server.tokenCommand;
+    const timeout = AbortSignal.timeout(tokenLimits.commandMs);
     try {
-      const { code, stdout } = await runProcess(program!, args, { cwd: process.cwd(), input: "", signal: AbortSignal.timeout(tokenLimits.commandMs) });
+      const { code, stdout } = await runProcess(program!, args, {
+        cwd: server.tokenCommandCwd ?? process.cwd(), input: "", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
       if (code === 0 && stdout.trim()) return stdout.trim();
     } catch (err) {
       if (err instanceof StillRunningError) throw err;

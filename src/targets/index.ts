@@ -26,7 +26,7 @@ class CommandTarget implements Target {
   constructor(config: CommandTargetConfig) { this.config = config; }
   async run(events: QueuedEvent[], ctx: TargetContext): Promise<TargetResult> {
     const [program, ...args] = this.config.command;
-    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env });
+    const run = await runProcess(program!, args, { cwd: this.config.cwd, input: body(events), signal: ctx.signal, pidFile: ctx.pidFile, env: ctx.env, authGrace: ctx.authGrace });
     if (run.code !== 0) throw new Error(`${program} stopped with code ${run.code}: ${run.stderr.trim().slice(-400)}`);
     return { summary: run.stdout.trim().slice(0, 500) };
   }
@@ -48,7 +48,9 @@ class WebhookTarget implements Target {
       headers["webhook-signature"] = `v1,${createHmac("sha256", key).update(`${id}.${at}.${payload}`).digest("base64")}`;
     }
     const response = await fetch(this.config.url, { method: "POST", headers, body: payload, redirect: "error", signal: ctx.signal });
-    await response.body?.cancel();
+    // An observed response status is enough. Discarding a broken response
+    // body must not turn an already accepted delivery into a retry.
+    void response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`the webhook answered HTTP ${response.status}`);
     return {};
   }

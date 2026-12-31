@@ -12,9 +12,11 @@ const held = new Set<DatabaseSync>();
  * of it when the process ends, however it ends, so there is no stale lock file
  * to judge and no moment when two processes both think they took it over.
  */
+export class LockHeldError extends Error {}
+
 export function acquireLock(dir: string): () => void {
   const release = tryLock(dir, "lock.db");
-  if (!release) throw new Error("already running for this state directory");
+  if (!release) throw new LockHeldError("already running for this state directory");
   return release;
 }
 

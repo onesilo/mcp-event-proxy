@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ConfigError, parseConfig, routes, targetEnv, type ClaudeTargetConfig, type ServerConfig } from "../src/config.ts";
-import { McpClient } from "../src/mcp.ts";
+import { McpClient, McpError } from "../src/mcp.ts";
 import { buildPrompt } from "../src/prompt.ts";
 import { acquireLock } from "../src/lock.ts";
 import { Proxy } from "../src/proxy.ts";
 import { State, StorageError } from "../src/state.ts";
-import { limits, processTable, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
+import { limits, processTable, runProcess, StillRunningError, stopGroup, stopLeftover } from "../src/targets/process.ts";
 import { readToken, tokenLimits } from "../src/token.ts";
 import { createTarget } from "../src/targets/index.ts";
 import type { QueuedEvent } from "../src/types.ts";
@@ -53,6 +53,32 @@ test("claude gets the events on stdin and continues its session", async (t) => {
   assert.equal(flag("--tools"), "Read");
   assert.equal(flag("--permission-mode"), "dontAsk");
   assert.equal(flag("--setting-sources"), "");
+});
+
+test("Claude's system prompt stays out of argv and its private file is removed", async (t) => {
+  const dir = tempDir(t); const capture = join(dir, "prompt-call.json"), pidFile = join(dir, "agent.pid");
+  const instruction = "PRIVATE SYSTEM INSTRUCTION";
+  const bin = script(dir, "claude", `const fs=require("fs");const args=process.argv.slice(2);const path=args[args.indexOf("--append-system-prompt-file")+1];fs.writeFileSync(${JSON.stringify(capture)},JSON.stringify({args,path,text:fs.readFileSync(path,"utf8"),mode:fs.statSync(path).mode&511,input:fs.readFileSync(0,"utf8")}));console.log(JSON.stringify({type:"result",subtype:"success",session_id:"new",is_error:false}))`);
+  await createTarget(claude(bin, dir, { prompt: instruction })).run([event({ text: "outside" })], { target: "c", pidFile, signal });
+  const call = JSON.parse(readFileSync(capture, "utf8"));
+  assert.ok(call.text.includes(instruction)); assert.equal(call.mode, 0o600);
+  assert.ok(!call.args.join(" ").includes(instruction)); assert.ok(!call.input.includes(instruction));
+  assert.ok(call.input.includes("outside")); assert.equal(existsSync(call.path), false);
+  const bad = script(dir, "bad", "process.exit(1)");
+  await assert.rejects(createTarget(claude(bad, dir, { prompt: instruction })).run([event()], { target: "c", pidFile, signal }));
+  assert.equal(existsSync(pidFile + ".prompt"), false);
+});
+
+test("webhook acceptance follows response status even if discarding its body fails", async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  const target = createTarget(parseConfig({ servers: { s: { url: "https://example.test/mcp" } }, targets: { w: { type: "webhook", url: "https://example.test" } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "w" }] }).targets.w!);
+  let status = 200;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    cancel() { throw new Error("body unavailable"); },
+  }), { status });
+  assert.deepEqual(await target.run([event()], { target: "w", signal }), {});
+  status = 503;
+  await assert.rejects(target.run([event()], { target: "w", signal }), /HTTP 503/);
 });
 
 test("a deleted session starts a new one; an error result is a failure even with exit code 0", async (t) => {
@@ -230,7 +256,7 @@ test("a group is not signalled again once it is gone, and a failed SIGKILL prove
 });
 
 test("a run left over from a target that is no longer used is stopped before any other starts", async (t) => {
-  const dir = tempDir(t); const copy = join(dir, "copy"); const pidFile = join(dir, "old.pid");
+  const dir = tempDir(t); const copy = join(dir, "copy"); mkdirSync(join(dir, "runs"), { mode: 0o700 }); const pidFile = join(dir, "runs", "old.pid");
   const bin = script(dir, "c", `require("fs").copyFileSync(${JSON.stringify(pidFile)},${JSON.stringify(copy)});setInterval(()=>{},1000)`);
   const old = createTarget(claude(bin, dir)).run([event()], { target: "old", signal, pidFile }); old.catch(() => {});
   await until(() => existsSync(copy) && readFileSync(copy, "utf8") !== "", "running");
@@ -472,7 +498,7 @@ test("a token command that ignores its time limit is stopped", async (t) => {
 
 test("a token command that cannot be stopped ends the proxy and is not started again", async (t) => {
   limits.termMs = limits.killMs = 200; tokenLimits.commandMs = 300; const kill = process.kill; let group = 0;
-  t.after(() => { process.kill = kill; limits.termMs = 10_000; limits.killMs = 5_000; tokenLimits.commandMs = 30_000; try { kill(-group, "SIGKILL"); } catch { /* gone */ } });
+  t.after(() => { process.kill = kill; limits.termMs = 10_000; limits.killMs = 5_000; tokenLimits.commandMs = 30_000; if (group > 1) try { kill(-group, "SIGKILL"); } catch { /* gone */ } });
   const dir = tempDir(t); const ran = join(dir, "ran");
   const tok = script(dir, "tok", `require("fs").appendFileSync(${JSON.stringify(ran)},"x");setInterval(()=>{},1000)`);
   const config = parseConfig({ stateDir: join(dir, "state"), servers: { s: { url: "https://x.test/mcp", tokenCommand: [tok] } }, targets: { c: { type: "command", command: ["x"] } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
@@ -481,4 +507,116 @@ test("a token command that cannot be stopped ends the proxy and is not started a
   const run = new Proxy({ config, state: new State(join(config.stateDir, "state.json")), log() {}, retryBaseMs: 1, target: () => ({ run: async () => ({}) }),
     client: () => new McpClient({ url: "https://x.test/mcp", token: () => readToken("s", config.servers.s!, config.stateDir) }) }).run(signal);
   await assert.rejects(run, StillRunningError); assert.equal(readFileSync(ran, "utf8"), "x");
+});
+
+test("an error that names no request does not end a subscription", async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  for (const own of [false, true]) {
+    globalThis.fetch = async (_url, init) => Response.json({ jsonrpc: "2.0", id: own ? JSON.parse(String(init!.body)).id : null, error: { code: -32601, message: "no" } });
+    await assert.rejects(new McpClient({ url: "https://x.test/mcp", token: async () => undefined }).poll({ name: "n", arguments: {}, cursor: null }), (e: any) => e instanceof McpError && e.final === own);
+  }
+});
+
+test("a poll without news copies and saves nothing", (t) => {
+  const file = join(tempDir(t), "state.json"); const state = new State(file); const route = { target: "c", source: "s", destination: "d" };
+  state.subscription("a", "s"); state.recordPoll("a", route, { events: [{ eventId: "e", name: "n" }], cursor: "c", truncated: false });
+  const before = state.snapshot(); const text = readFileSync(file, "utf8");
+  assert.equal(state.recordPoll("a", route, { events: [], cursor: "c", truncated: false }), 0);
+  assert.equal(state.snapshot(), before); assert.equal(readFileSync(file, "utf8"), text);
+  state.stop("a", "x"); state.recordPoll("a", route, { events: [], cursor: "c", truncated: false }); assert.equal(state.snapshot().subscriptions.a!.stopped, undefined);
+});
+
+test("a Claude answer needs a session id that is text", async (t) => {
+  const dir = tempDir(t); const command = join(dir, "claude");
+  const config = parseConfig({ stateDir: dir, servers: { s: { url: "https://x.test/mcp" } }, targets: { c: { type: "claude", prompt: "p", cwd: dir, command } }, subscriptions: [{ id: "a", server: "s", event: "n", target: "c" }] });
+  const run = (id: unknown) => {
+    writeFileSync(command, `#!/bin/sh\ncat >/dev/null\necho '${JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: id })}'\n`, { mode: 0o700 });
+    return createTarget(config.targets.c!).run([], { target: "c", signal: new AbortController().signal } as any);
+  };
+  for (const bad of [true, {}, "", null]) await assert.rejects(run(bad), /claude stopped/);
+  assert.equal((await run("abc")).sessionId, "abc");
+});
+
+
+test("a 401 with a stalled body refreshes as soon as the headers arrive", { timeout: 5000 }, async (t) => {
+  const real = globalThis.fetch; t.after(() => { globalThis.fetch = real; });
+  let canceled = false, requests = 0, rejected: string | undefined;
+  globalThis.fetch = async (_url, init) => {
+    if (++requests === 1) return new Response(new ReadableStream({ cancel() { canceled = true; } }), { status: 401 });
+    return Response.json({ jsonrpc: "2.0", id: JSON.parse(String(init!.body)).id, result: { events: [], cursor: "c" } });
+  };
+  const client = new McpClient({ url: "https://x.test/mcp", token: async (r) => { rejected = r; return r ? "new" : "old"; } });
+  assert.equal((await client.poll({ name: "n", arguments: {}, cursor: null })).cursor, "c");
+  assert.equal(rejected, "old"); assert.equal(canceled, true); assert.equal(requests, 2);
+});
+
+
+test("a backward clock adjustment uses the earliest expiry of retained runs", (t) => {
+  const state = new State(join(tempDir(t), "state.json"));
+  const at = 1e12;
+  state.startRun("t", [], at + 1_800_000); state.startRun("t", [], at);
+  assert.equal(state.runAllowedAt("t", 2, at), at + 3_600_000);
+});
+
+test("names that mean something on every object are refused", () => {
+  const raw = ([server, target, id]: readonly string[]) => JSON.parse(`{"servers":{"${server}":{"url":"https://x.test/mcp"}},"targets":{"${target}":{"type":"command","command":["true"]}},"subscriptions":[{"id":"${id}","server":"${server}","event":"n","target":"${target}"}]}`);
+  parseConfig(raw(["s", "t", "a"]));
+  for (const bad of ["__proto__", "constructor"]) for (const names of [[bad, "t", "a"], ["s", bad, "a"], ["s", "t", bad]]) {
+    assert.throws(() => parseConfig(raw(names)), (e: Error) => e instanceof ConfigError && /cannot be used as a name/.test(e.message));
+  }
+});
+
+test("names that a disk ignoring case would store in one file are refused", () => {
+  const raw = (servers: string[], targets: string[]) => ({
+    servers: Object.fromEntries(servers.map((n) => [n, { url: "https://x.test/mcp" }])),
+    targets: Object.fromEntries(targets.map((n) => [n, { type: "command", command: ["true"] }])),
+    subscriptions: [{ id: "a", server: servers[0], event: "n", target: targets[0] }],
+  });
+  parseConfig(raw(["work", "home"], ["build", "Test"]));
+  for (const names of [raw(["Work", "work"], ["build"]), raw(["work"], ["Build", "build"])]) {
+    assert.throws(() => parseConfig(names), (e: Error) => e instanceof ConfigError && /differ only by upper and lower case/.test(e.message));
+  }
+});
+
+test("a program that cannot be stopped does not keep the proxy from ending", async (t) => {
+  const dir = tempDir(t), pidFile = join(dir, "c.pid"), started = join(dir, "started");
+  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
+  const main = join(dir, "main.mjs");
+  writeFileSync(main, `import { existsSync } from "node:fs";
+    import { limits, runProcess } from ${JSON.stringify(new URL("../src/targets/process.ts", import.meta.url).href)};
+    limits.termMs = limits.killMs = 50; const kill = process.kill;
+    process.kill = (pid, sig) => sig === 0 || sig === undefined ? kill.call(process, pid, sig) : true;
+    const stop = new AbortController();
+    const wait = setInterval(() => { if (existsSync(${JSON.stringify(started)})) { clearInterval(wait); stop.abort(); } }, 20);
+    await runProcess(${JSON.stringify(bin)}, [], { cwd: ${JSON.stringify(dir)}, input: "", signal: stop.signal, pidFile: ${JSON.stringify(pidFile)} }).catch((e) => console.log(e.constructor.name));`);
+  try {
+    const out = execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", main], { encoding: "utf8", timeout: 20_000 });
+    assert.equal(out.trim(), "StillRunningError"); assert.ok(existsSync(pidFile));
+  } finally { try { process.kill(-JSON.parse(readFileSync(pidFile, "utf8")).pid, "SIGKILL"); } catch { /* it never started */ } }
+});
+
+test("a run note that cannot be removed does not turn a finished program into a failure", { skip: process.getuid?.() === 0 }, async (t) => {
+  const dir = tempDir(t), runs = join(dir, "runs"), pidFile = join(runs, "c.pid"); mkdirSync(runs, { mode: 0o700 });
+  const bin = script(dir, "c", `process.stdin.resume();require("fs").chmodSync(${JSON.stringify(runs)},0o500);process.stdout.write("done");process.exitCode=0;process.stdin.destroy()`);
+  try {
+    const result = await runProcess(bin, [], { cwd: dir, input: "", signal, pidFile });
+    assert.deepEqual([result.code, result.stdout], [0, "done"]);
+    assert.ok(existsSync(pidFile));
+  } finally { chmodSync(runs, 0o700); }
+});
+
+test("a prompt file that cannot be removed does not hide that the run is still going", async (t) => {
+  const dir = tempDir(t); const runs = join(dir, "runs"); mkdirSync(runs, { mode: 0o700 }); const pidFile = join(runs, "c.pid"); const started = join(dir, "started");
+  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
+  const before = { ...limits }; const kill = process.kill; let pid = 0;
+  const stop = new AbortController(); const run = createTarget(claude(bin, dir)).run([event()], { target: "c", signal: stop.signal, pidFile }); run.catch(() => {});
+  try {
+    await until(() => existsSync(started), "started"); pid = JSON.parse(readFileSync(pidFile, "utf8")).pid;
+    Object.assign(limits, { termMs: 50, authTermMs: 50, killMs: 50 }); process.kill = (() => true) as typeof process.kill;
+    chmodSync(runs, 0o500); stop.abort(); // no signal arrives, and nothing can be removed
+    await assert.rejects(run, StillRunningError);
+  } finally { // here, because the folder is removed before any later hook runs
+    process.kill = kill; Object.assign(limits, before); chmodSync(runs, 0o700);
+    if (pid > 1) process.kill(-pid, "SIGKILL");
+  }
 });

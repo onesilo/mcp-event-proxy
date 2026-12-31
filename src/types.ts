@@ -41,6 +41,8 @@ export interface TargetContext {
   env?: NodeJS.ProcessEnv;
   /** Where a target notes the program it started. */
   pidFile?: string;
+  /** Give an already-sent OAuth refresh time to save its response when stopping. */
+  authGrace?: boolean;
 }
 
 /** Resolving means the agent finished its run. Anything else is a throw. */

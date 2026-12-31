@@ -1,12 +1,13 @@
-import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type SubscriptionConfig, type TargetConfig, routes, targetEnv } from "./config.ts";
 import { McpClient, McpError } from "./mcp.ts";
 import { SignInChangedError } from "./oauth.ts";
 import { type State, StorageError } from "./state.ts";
-import { StillRunningError, stopLeftover } from "./targets/process.ts";
+import { privateDir } from "./files.ts";
+import { runsDir, StillRunningError, stopLeftovers } from "./targets/process.ts";
 import { withSignIns } from "./token.ts";
 import type { Route, Target } from "./types.ts";
+import { waitForPoll, type PollWake, type ServiceActivity } from "./service-activity.ts";
 
 export interface ProxyOptions {
   config: Config;
@@ -23,6 +24,11 @@ export interface ProxyOptions {
   signInCheckMs?: number;
   finishMs?: number;
   now?(): number;
+  /** Metadata-only diagnostics for the unattended service. */
+  activity?(event: ServiceActivity): void;
+  pollWake?: PollWake;
+  /** The service pins executable paths for execution, but keeps the written configuration's routes. */
+  routeConfig?: Config;
 }
 
 const MAX_RETRY_MS = 30 * 60_000;
@@ -36,7 +42,7 @@ export class Proxy {
   constructor(options: ProxyOptions) {
     this.o = options;
     for (const name of Object.keys(options.config.servers)) this.signIns.set(name, options.signIn?.(name));
-    this.routes = routes(options.config, (name) => this.signIns.get(name));
+    this.routes = routes(options.routeConfig ?? options.config, (name) => this.signIns.get(name));
   }
 
   /** The sign-in of each OAuth server when this proxy started. */
@@ -63,14 +69,20 @@ export class Proxy {
     failed.signal.addEventListener("abort", () => { setTimeout(() => late.abort(), this.o.finishMs ?? 30_000).unref(); });
     const delivery = AbortSignal.any([outer, late.signal]);
     // Also for targets that are no longer used: their events may be queued for another one.
-    for (const file of readdirSync(this.o.config.stateDir).filter((f) => f.endsWith(".pid"))) {
-      if (await stopLeftover(join(this.o.config.stateDir, file))) this.o.log("warn", `${decodeURIComponent(file.slice(0, -4))}: stopped a run left over from before a crash`);
-    }
+    await stopLeftovers(this.o.config.stateDir, (name) => this.o.log("warn", `${name}: stopped a run left over from before a crash`));
     if (signal.aborted) return;
     const lost = this.o.state.reconcile(this.routes);
-    if (lost) this.o.log("warn", `set aside ${lost} event(s) whose subscription or target was changed or removed`);
+    if (lost) {
+      this.o.activity?.({ kind: "dead-events", count: lost });
+      this.o.log("warn", `set aside ${lost} event(s) whose subscription or target was changed or removed`);
+    }
     let first: unknown;
-    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => { first ??= err; failed.abort(); });
+    const guard = (loop: Promise<void>) => loop.catch((err: unknown) => {
+      // A sign-in change is a normal restart, not a reason to hide a failed
+      // save or a group that we couldn't stop during that restart.
+      if (first === undefined || (first instanceof SignInChangedError && !(err instanceof SignInChangedError))) first = err;
+      failed.abort();
+    });
     const used = new Set(this.o.config.subscriptions.map((s) => s.target));
     await Promise.all([
       ...this.o.config.subscriptions.map((s) => guard(this.pollLoop(s, signal))),
@@ -101,13 +113,18 @@ export class Proxy {
     let failures = 0;
     while (!signal.aborted) {
       let wait: number;
+      const generation = this.o.pollWake?.generation;
+      const wake = new AbortController();
+      const unsubscribe = this.o.pollWake?.subscribe(() => wake.abort());
+      const polling = AbortSignal.any([signal, wake.signal]);
       try {
         const poll = await client.poll({
           name: sub.event, arguments: sub.arguments, cursor: state.subscription(sub.id, route.source).cursor,
           ...(sub.maxAgeMinutes ? { maxAgeMs: Math.round(sub.maxAgeMinutes * 60_000) } : {}),
-        }, signal);
+        }, polling);
         this.checkSignIn(sub.server);
         const added = state.recordPoll(sub.id, route, poll);
+        this.o.activity?.({ kind: "poll", count: added });
         if (failures) log("info", `${sub.id}: connected again`);
         failures = 0;
         if (added) { log("info", `${sub.id}: ${added} new`); this.wakes.get(sub.target)?.(); }
@@ -117,17 +134,22 @@ export class Proxy {
         if (err instanceof StorageError || err instanceof StillRunningError || err instanceof SignInChangedError) throw err;
         this.checkSignIn(sub.server);
         if (signal.aborted) return;
+        // A wake interrupted this request, not the subscription. Retry now;
+        // token refreshes already sent finish and save before this happens.
+        if (wake.signal.aborted) continue;
         const message = (err as Error).message;
         if (err instanceof McpError && err.final) {
           state.stop(sub.id, message);
+          this.o.activity?.({ kind: "subscription-stopped" });
           log("error", `${sub.id}: stopped, the server refused the subscription: ${message}`);
           return;
         }
         failures++;
+        this.o.activity?.({ kind: "poll-failed", unauthorized: err instanceof McpError && err.unauthorized });
         wait = this.backoff(failures);
         log(err instanceof McpError && err.unauthorized ? "error" : "warn", `${sub.id}: ${message}; next try in ${Math.round(wait / 1000)}s`);
-      }
-      await sleep(wait, signal);
+      } finally { unsubscribe?.(); }
+      await waitForPoll(wait, signal, this.o.pollWake, generation);
     }
   }
 
@@ -142,7 +164,9 @@ export class Proxy {
     const checkSignIns = () => { for (const server of given) this.checkSignIn(server); };
     const feeding = this.o.config.subscriptions.filter((s) => s.target === name).map((s) => s.server);
     const { destination } = [...this.routes.values()].find((r) => r.target === name)!;
-    const pidFile = join(this.o.config.stateDir, `${encodeURIComponent(name)}.pid`);
+    const runs = runsDir(this.o.config.stateDir);
+    privateDir(runs);
+    const pidFile = join(runs, `${encodeURIComponent(name)}.pid`);
     while (!signal.aborted) {
       const at = state.nextAt(name, this.now());
       if (at === undefined || at > this.now()) {
@@ -153,6 +177,7 @@ export class Proxy {
       if (signal.aborted) return;
       const allowedAt = state.runAllowedAt(name, config.maxRunsPerHour, this.now());
       if (allowedAt > this.now()) {
+        this.o.activity?.({ kind: "rate-limited" });
         log("warn", `${name}: reached ${config.maxRunsPerHour} runs an hour; events wait until ${new Date(allowedAt).toISOString()}`);
         await sleep(allowedAt - this.now(), signal);
         continue;
@@ -162,12 +187,13 @@ export class Proxy {
       const keys = events.map((e) => e.key);
       for (const server of [...given, ...feeding]) this.checkSignIn(server);
       state.startRun(name, keys, this.now());
+      this.o.activity?.({ kind: "run-started", count: events.length });
       log("info", `${name}: running for ${events.length} event${events.length === 1 ? "" : "s"}`);
       const timeout = AbortSignal.timeout(Math.ceil(config.timeoutMinutes * 60_000));
       let result;
       try {
         result = await target.run(events, {
-          target: name, pidFile, env, sessionId: state.session(name, destination),
+          target: name, pidFile, env, authGrace: given.length > 0, sessionId: state.session(name, destination),
           signal: AbortSignal.any([config.type === "webhook" ? delivery : signal, timeout]),
         });
       } catch (err) {
@@ -177,6 +203,8 @@ export class Proxy {
         checkSignIns();
         const message = timeout.aborted ? `stopped after ${config.timeoutMinutes} minutes` : (err as Error).message;
         const dead = state.fail(keys, message, (n) => (n >= config.maxAttempts ? null : this.now() + this.backoff(n)));
+        this.o.activity?.({ kind: "run-failed" });
+        if (dead.length) this.o.activity?.({ kind: "dead-events", count: dead.length });
         log("warn", `${name}: failed: ${message}`);
         if (dead.length) log("error", `${name}: gave up on ${dead.length} event(s); see "mcp-event-proxy status"`);
         continue;
@@ -185,6 +213,7 @@ export class Proxy {
       checkSignIns();
       if (result.sessionId) state.setSession(name, destination, result.sessionId);
       state.complete(keys);
+      this.o.activity?.({ kind: "run-finished" });
       log("info", `${name}: done`);
     }
   }
