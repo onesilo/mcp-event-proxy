@@ -513,6 +513,18 @@ function rememberPins(manifest: Manifest, e: ServiceEnvironment): void {
   writePrivate(approvedPinsFile(manifest.stateDir), JSON.stringify({ version: 1, pins: [...manifest.pins, ...removed] }) + "\n", e.uid);
 }
 
+/**
+ * Token commands no install has approved, whose server already has saved
+ * events: a foreground run may have used another program, folder or account.
+ */
+function unverifiedTokens(config: Config, pins: Pin[], prior: Pin[], e: ServiceEnvironment): boolean {
+  const fresh = new Set(pins.filter((pin) => pin.kind === "token" && !prior.some((p) => samePin(p, pin))).map((pin) => pin.name));
+  const file = join(config.stateDir, "state.json");
+  if (!fresh.size || !optionalStat(file)) return false;
+  const saved = JSON.parse(readPrivate(file, e.uid)) as { subscriptions?: object };
+  return config.subscriptions.some((s) => fresh.has(s.server) && Object.hasOwn(saved.subscriptions ?? {}, s.id));
+}
+
 export function installService(configFile: string, e = serviceEnvironment(), adopt = false): { changed: boolean; environmentWarning: boolean } {
   return managing(e, () => install(configFile, e, adopt));
 }
@@ -549,6 +561,9 @@ function install(configFile: string, e: ServiceEnvironment, adopt: boolean): { c
     return old && (old.executable !== pin.executable || (pin.kind === "token" && old.cwd !== pin.cwd));
   })) {
     throw new Error("A configured program or token command folder changed. Use service install --adopt only if the old event state belongs to it.");
+  }
+  if (!adopt && unverifiedTokens(config, manifest.pins, priorPins, e)) {
+    throw new Error("This state directory already has events read with a token command that no install has checked. If the command gives the same account from this folder, use service install --adopt.");
   }
   if (active) bootout(e, active);
   rememberPins(manifest, e);

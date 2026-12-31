@@ -86,6 +86,8 @@ If reinstall resolves the same configured command to a different executable or
 a token command to a different working folder, it refuses to continue unless
 you explicitly add `--adopt` to service install. Do that only if the old cursor,
 waiting events and conversation belong to the new program and sign-in.
+The first install also asks for `--adopt` if a foreground run already read events
+with a token command: it cannot tell which folder or account that run used.
 Approved pins remain in the private event-state directory after uninstall.
 Uninstall the existing service first if changing its state directory.
 The installed plist is attested by its private generation manifest, so updating

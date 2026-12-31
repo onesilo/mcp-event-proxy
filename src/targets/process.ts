@@ -81,6 +81,8 @@ export async function runProcess(command: string, args: string[], opts: {
     child.stdin.destroy();
     child.stdout.destroy();
     child.stderr.destroy();
+    // Nor may a program that could not be stopped. Its note stays for the next start.
+    child.unref();
   }
 }
 

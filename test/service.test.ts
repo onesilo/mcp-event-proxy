@@ -316,6 +316,23 @@ test("same-length config edit preserving mtime still reloads", async (t) => {
   assert.equal(calls.filter((a) => a[0] === "bootout").length, 1);
 });
 
+test("a first install does not take over events a foreground token command read", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, state, calls } = f;
+  mkdirSync(state, { mode: 0o700 });
+  writeFileSync(join(state, "state.json"), JSON.stringify({ version: 2, subscriptions: { private: { fingerprint: "f", cursor: "c", seen: [] } }, queue: [], dead: [], sessions: {}, runs: {} }), { mode: 0o600 });
+  assert.throws(() => installService(file, e), /--adopt/);
+  assert.equal(calls.some((c) => c[0] === "bootstrap"), false);
+  assert.equal(installService(file, e, true).changed, true);
+  assert.equal(installService(file, e).changed, false);
+});
+
+test("a first install over state of other subscriptions needs no adoption", (t) => {
+  const f = fixture(t); if (!f) return; const { e, file, state } = f;
+  mkdirSync(state, { mode: 0o700 });
+  writeFileSync(join(state, "state.json"), JSON.stringify({ version: 2, subscriptions: { other: { fingerprint: "f", cursor: "c", seen: [] } }, queue: [], dead: [], sessions: {}, runs: {} }), { mode: 0o600 });
+  assert.equal(installService(file, e).changed, true);
+});
+
 test("uninstall retains approved pins and the next install requires adoption", async (t) => {
   const f = fixture(t); if (!f) return; const { e, file, home, state } = f;
   installService(file, e);

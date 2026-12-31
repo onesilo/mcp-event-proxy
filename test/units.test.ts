@@ -578,6 +578,23 @@ test("names that a disk ignoring case would store in one file are refused", () =
   }
 });
 
+test("a program that cannot be stopped does not keep the proxy from ending", async (t) => {
+  const dir = tempDir(t), pidFile = join(dir, "c.pid"), started = join(dir, "started");
+  const bin = script(dir, "c", `require("fs").writeFileSync(${JSON.stringify(started)},"x");setInterval(()=>{},1000)`);
+  const main = join(dir, "main.mjs");
+  writeFileSync(main, `import { existsSync } from "node:fs";
+    import { limits, runProcess } from ${JSON.stringify(new URL("../src/targets/process.ts", import.meta.url).href)};
+    limits.termMs = limits.killMs = 50; const kill = process.kill;
+    process.kill = (pid, sig) => sig === 0 || sig === undefined ? kill.call(process, pid, sig) : true;
+    const stop = new AbortController();
+    const wait = setInterval(() => { if (existsSync(${JSON.stringify(started)})) { clearInterval(wait); stop.abort(); } }, 20);
+    await runProcess(${JSON.stringify(bin)}, [], { cwd: ${JSON.stringify(dir)}, input: "", signal: stop.signal, pidFile: ${JSON.stringify(pidFile)} }).catch((e) => console.log(e.constructor.name));`);
+  try {
+    const out = execFileSync(process.execPath, ["--disable-warning=ExperimentalWarning", main], { encoding: "utf8", timeout: 20_000 });
+    assert.equal(out.trim(), "StillRunningError"); assert.ok(existsSync(pidFile));
+  } finally { try { process.kill(-JSON.parse(readFileSync(pidFile, "utf8")).pid, "SIGKILL"); } catch { /* it never started */ } }
+});
+
 test("a run note that cannot be removed does not turn a finished program into a failure", { skip: process.getuid?.() === 0 }, async (t) => {
   const dir = tempDir(t), runs = join(dir, "runs"), pidFile = join(runs, "c.pid"); mkdirSync(runs, { mode: 0o700 });
   const bin = script(dir, "c", `process.stdin.resume();require("fs").chmodSync(${JSON.stringify(runs)},0o500);process.stdout.write("done");process.exitCode=0;process.stdin.destroy()`);
